@@ -327,7 +327,7 @@ enum EnhanceBenchmarkCommand {
     // MARK: - Scoring
 
     private static func transcribe(_ asr: AsrManager, _ samples: [Float]) async throws -> String {
-        var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        var state = try TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         return try await asr.transcribe(samples, decoderState: &state).text
     }
 

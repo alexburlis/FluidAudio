@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// HuggingFace HTTP plumbing for the download stack: the shared configured
 /// session, offline-mode storage, token resolution, authorized request
@@ -10,10 +11,13 @@ enum HFClient {
     /// lazily on first use. `ModelHub.session` is the public spelling.
     static let session: URLSession = ModelRegistry.configuredSession()
 
+    private static let _offlineMode = OSAllocatedUnfairLock(initialState: false)
+
     /// Offline-mode storage; `ModelHub.offlineMode` is the public spelling.
-    /// Set once at startup before any loaders are touched
-    /// (`nonisolated(unsafe)` is acceptable under that contract).
-    nonisolated(unsafe) static var offlineMode: Bool = false
+    static var offlineMode: Bool {
+        get { _offlineMode.withLock { $0 } }
+        set { _offlineMode.withLock { $0 = newValue } }
+    }
 
     /// Authenticated data fetch (`ModelHub.fetchWithAuth` is the public
     /// spelling): authorized request on the shared session.

@@ -168,7 +168,7 @@ public enum TTSAsrVerifyCommand {
 
                 // Transcribe.
                 let asr0 = Date()
-                var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+                var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
                 let transcription = try await asr.transcribe(
                     wavURL, decoderState: &decoderState)
                 let asrS = Date().timeIntervalSince(asr0)
@@ -304,7 +304,7 @@ public enum TTSAsrVerifyCommand {
                 let audioS = Double(audioFile.length) / audioFile.processingFormat.sampleRate
 
                 let asr0 = Date()
-                var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+                var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
                 let transcription = try await asr.transcribe(wavURL, decoderState: &decoderState)
                 let asrS = Date().timeIntervalSince(asr0)
 

@@ -267,7 +267,7 @@ public actor SlidingWindowAsrManager {
 
         // Create decoder state with correct layer count for this model
         if let mgr = asrManager {
-            self.decoderState = TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
+            self.decoderState = try TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
         }
 
         // Reset sliding window state
@@ -442,11 +442,14 @@ public actor SlidingWindowAsrManager {
     public var transcriptionUpdates: AsyncStream<SlidingWindowTranscriptionUpdate> {
         // Ordered callers subscribe after startOrderedStreaming. Each update
         // contains a complete snapshot, so a slow UI only needs the newest one.
-        // Legacy consumers may accumulate individual confirmed segments.
-        AsyncStream(bufferingPolicy: orderedInputState == nil ? .unbounded : .bufferingNewest(1)) { continuation in
+        // Pre-stream and legacy consumers use a bounded newest-64 buffer to avoid
+        // unbounded memory growth if a consumer subscribes before startOrderedStreaming
+        // or lags behind emission.
+        AsyncStream(bufferingPolicy: orderedInputState == nil ? .bufferingNewest(64) : .bufferingNewest(1)) {
+            continuation in
             self.updateContinuation = continuation
 
-            continuation.onTermination = { @Sendable _ in
+            continuation.onTermination = { @Sendable [weak self] _ in
                 Task { [weak self] in
                     await self?.clearUpdateContinuation()
                 }
@@ -544,7 +547,7 @@ public actor SlidingWindowAsrManager {
 
         // Reset decoder state
         if let mgr = asrManager {
-            self.decoderState = TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
+            self.decoderState = try TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
         }
 
         // Reset sliding window state
@@ -1171,8 +1174,12 @@ public actor SlidingWindowAsrManager {
     private func resetDecoderForRecovery() async {
         guard let mgr = asrManager else { return }
 
-        // Recreate decoder state
-        self.decoderState = TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount)
+        // Recreate decoder state (falling back to in-place reset if allocation fails)
+        if let freshState = try? TdtDecoderState.make(decoderLayers: await mgr.decoderLayerCount) {
+            self.decoderState = freshState
+        } else {
+            self.decoderState?.reset()
+        }
         logger.info("Successfully reset decoder state during error recovery")
     }
 }

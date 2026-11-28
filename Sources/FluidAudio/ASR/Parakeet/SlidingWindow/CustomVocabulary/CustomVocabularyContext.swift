@@ -184,16 +184,18 @@ public struct CustomVocabularyContext: Sendable {
 
         // Validate and normalize vocabulary terms
         var validatedTerms: [CustomVocabularyTerm] = []
+        var warningTermCount = 0
+        var droppedEmptyCount = 0
         for term in config.terms {
             let (sanitized, warnings) = sanitizeVocabularyTerm(term.text)
 
             if !warnings.isEmpty {
-                logger.warning("Term '\(term.text)': \(warnings.joined(separator: ", "))")
+                warningTermCount += 1
             }
 
             // Skip empty terms after sanitization
             guard !sanitized.isEmpty else {
-                logger.warning("Term '\(term.text)' is empty after sanitization, skipping")
+                droppedEmptyCount += 1
                 continue
             }
 
@@ -213,6 +215,11 @@ public struct CustomVocabularyContext: Sendable {
                 minSimilarity: term.minSimilarity
             )
             validatedTerms.append(sanitizedTerm)
+        }
+        if warningTermCount > 0 || droppedEmptyCount > 0 {
+            logger.warning(
+                "Sanitized custom vocabulary: \(warningTermCount) term(s) had warnings, \(droppedEmptyCount) empty term(s) skipped"
+            )
         }
 
         return CustomVocabularyContext(

@@ -535,7 +535,7 @@ public enum CtcEarningsBenchmark {
             asrText = unifiedResult.text
             asrTimings = unifiedResult.tokenTimings
         } else if let asrManager {
-            var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+            var decoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
             let tdtResult = try await asrManager.transcribe(wavFile, decoderState: &decoderState)
             asrText = tdtResult.text
             asrTimings = tdtResult.tokenTimings

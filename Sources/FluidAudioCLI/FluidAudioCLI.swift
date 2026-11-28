@@ -13,6 +13,7 @@ struct FluidAudioCLI {
     static let cliLogger = AppLogger(category: "Main")
 
     static func main() async {
+        AppLogger.mirrorsToConsole = true
         let arguments = CommandLine.arguments
 
         guard arguments.count > 1 else {

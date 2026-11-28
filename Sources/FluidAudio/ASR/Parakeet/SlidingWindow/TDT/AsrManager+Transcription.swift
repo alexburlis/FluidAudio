@@ -896,7 +896,7 @@ extension AsrManager {
             lastWordStartFrame: trailingWordStart.flatMap { previousTokenTimestamps?[$0] }
         )
         if redecodePlan.initialTimeIndexOverride == 0 {
-            decoderState = TdtDecoderState.make(decoderLayers: decoderLayerCount)
+            decoderState = try TdtDecoderState.make(decoderLayers: decoderLayerCount)
         }
         let (hypothesis, encLen) = try await executeMLInferenceWithTimings(
             padded,

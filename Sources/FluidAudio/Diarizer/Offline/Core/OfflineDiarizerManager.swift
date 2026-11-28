@@ -3,6 +3,7 @@ import Accelerate
 @preconcurrency import CoreML
 import Foundation
 import OSLog
+import os
 
 @available(macOS 14.0, iOS 17.0, *)
 private enum OfflinePreparationWorkerResult: Sendable {
@@ -15,11 +16,20 @@ public final class OfflineDiarizerManager {
     private let logger = AppLogger(category: "OfflineDiarizer")
     private let config: OfflineDiarizerConfig
 
-    // CoreML models are not Sendable but are used read-only after initialization.
-    // We manage the safety ourselves by only writing during initialization.
-    nonisolated(unsafe) private var models: OfflineDiarizerModels?
-    /// Runs `embedSpans`; replaced with the models, like them only written during initialization.
-    nonisolated(unsafe) private var spanEmbedder: OfflineSpanEmbedder?
+    private struct RuntimeState: Sendable {
+        var models: OfflineDiarizerModels?
+        var spanEmbedder: OfflineSpanEmbedder?
+    }
+
+    private let runtimeState = OSAllocatedUnfairLock(initialState: RuntimeState())
+
+    private var models: OfflineDiarizerModels? {
+        runtimeState.withLock { $0.models }
+    }
+
+    private var spanEmbedder: OfflineSpanEmbedder? {
+        runtimeState.withLock { $0.spanEmbedder }
+    }
 
     public init(config: OfflineDiarizerConfig = .default) {
         self.config = config
@@ -36,8 +46,11 @@ public final class OfflineDiarizerManager {
                     + "Fixed in macOS 15. "
                     + "See https://github.com/FluidInference/FluidAudio/issues/878")
         }
-        self.models = models
-        self.spanEmbedder = OfflineSpanEmbedder(models: models, config: config)
+        let embedder = OfflineSpanEmbedder(models: models, config: config)
+        runtimeState.withLock { state in
+            state.models = models
+            state.spanEmbedder = embedder
+        }
         logger.info("Offline diarizer models initialized")
     }
 
@@ -276,7 +289,7 @@ public final class OfflineDiarizerManager {
             }
 
             group.addTask(priority: .userInitiated) { [capturedModels, capturedConfig] in
-                let extractor = OfflineEmbeddingExtractor(
+                let extractor = try OfflineEmbeddingExtractor(
                     fbankModel: capturedModels.fbankModel,
                     embeddingModel: capturedModels.embeddingModel,
                     pldaTransform: PLDATransform(
@@ -454,7 +467,7 @@ public final class OfflineDiarizerManager {
         // reconstruction helper doesn't own — hand it a closure instead.
         let spanEmbedder: ((Double, Double) -> [Float]?)?
         if config.zeroVoteReembed.enabled, !centroids.isEmpty {
-            let extractor = OfflineEmbeddingExtractor(
+            let extractor = try OfflineEmbeddingExtractor(
                 fbankModel: models.fbankModel,
                 embeddingModel: models.embeddingModel,
                 pldaTransform: pldaTransform,
@@ -658,7 +671,7 @@ public final class OfflineDiarizerManager {
     }
 
     private func prewarmEmbeddingStack(models: OfflineDiarizerModels) async throws {
-        let extractor = OfflineEmbeddingExtractor(
+        let extractor = try OfflineEmbeddingExtractor(
             fbankModel: models.fbankModel,
             embeddingModel: models.embeddingModel,
             pldaTransform: PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi),
@@ -1142,15 +1155,19 @@ private actor OfflineSpanEmbedder {
     }
 
     func embedSpans(audioSource: AudioSampleSource, spans: [Range<TimeInterval>]) throws -> [[Float]] {
-        let extractor =
-            self.extractor
-            ?? OfflineEmbeddingExtractor(
+        let extractor: OfflineEmbeddingExtractor
+        if let existing = self.extractor {
+            extractor = existing
+        } else {
+            let created = try OfflineEmbeddingExtractor(
                 fbankModel: models.fbankModel,
                 embeddingModel: models.embeddingModel,
                 pldaTransform: nil,
                 config: config
             )
-        self.extractor = extractor
+            self.extractor = created
+            extractor = created
+        }
         return try extractor.embedSpans(audioSource: audioSource, spans: spans)
     }
 }

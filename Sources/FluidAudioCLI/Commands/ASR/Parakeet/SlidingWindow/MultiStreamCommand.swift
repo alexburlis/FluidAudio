@@ -178,7 +178,8 @@ enum MultiStreamCommand {
             let activeStreams = await session.activeStreams
             logger.info("Active streams: \(activeStreams.count)")
             for (source, stream) in activeStreams {
-                logger.info("  - \(source): \(await stream.source)")
+                let streamSource = await stream.source
+                logger.info("  - \(source): \(streamSource)")
             }
 
             await session.cleanup()

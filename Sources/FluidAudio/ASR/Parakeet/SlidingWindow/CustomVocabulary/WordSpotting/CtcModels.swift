@@ -325,20 +325,36 @@ extension CtcModels {
     }
 
     /// Load vocabulary from vocab.json in the given directory.
-    private static func loadVocabulary(from directory: URL) throws -> [Int: String] {
+    static func loadVocabulary(from directory: URL) throws -> [Int: String] {
         let vocabPath = directory.appendingPathComponent("vocab.json")
         guard FileManager.default.fileExists(atPath: vocabPath.path) else {
             throw AsrModelsError.modelNotFound("vocab.json", vocabPath)
         }
 
         let data = try Data(contentsOf: vocabPath)
-        let jsonDict = try JSONSerialization.jsonObject(with: data) as? [String: String] ?? [:]
+        let jsonObject = try JSONSerialization.jsonObject(with: data)
 
         var vocabulary: [Int: String] = [:]
-        for (key, value) in jsonDict {
-            if let tokenId = Int(key) {
-                vocabulary[tokenId] = value
+        if let jsonDict = jsonObject as? [String: String] {
+            for (key, value) in jsonDict {
+                if let tokenId = Int(key) {
+                    vocabulary[tokenId] = value
+                }
             }
+        } else if let jsonArray = jsonObject as? [String] {
+            for (index, token) in jsonArray.enumerated() {
+                vocabulary[index] = token
+            }
+        } else {
+            throw AsrModelsError.loadingFailed(
+                "CTC vocabulary file at \(vocabPath.path) has unexpected JSON format"
+            )
+        }
+
+        guard !vocabulary.isEmpty else {
+            throw AsrModelsError.loadingFailed(
+                "CTC vocabulary file at \(vocabPath.path) contained no valid token entries"
+            )
         }
 
         logger.info("Loaded CTC vocabulary with \(vocabulary.count) tokens from \(vocabPath.path)")

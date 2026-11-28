@@ -219,7 +219,7 @@ public class ASRBenchmark {
 
         // Measure only inference time for accurate RTFx calculation
         let url = URL(fileURLWithPath: file.audioPath.path)
-        var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+        var decoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
         let silence = Int((config.leadingSilenceSeconds * 16000).rounded())
         let padded = silence > 0 ? [Float](repeating: 0, count: silence) + audioSamples : nil
         let inferenceStartTime = Date()
@@ -291,7 +291,7 @@ public class ASRBenchmark {
             let audioToProcess = Array(audioSamples[0..<totalSamplesToProcess])
 
             // Measure only inference time for this chunk
-            var chunkDecoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+            var chunkDecoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
             let chunkInferenceStartTime = Date()
             let result = try await asrManager.transcribe(audioToProcess, decoderState: &chunkDecoderState)
             let chunkInferenceTime = Date().timeIntervalSince(chunkInferenceStartTime)

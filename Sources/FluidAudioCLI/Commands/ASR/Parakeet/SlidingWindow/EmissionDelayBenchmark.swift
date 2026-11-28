@@ -199,7 +199,7 @@ public enum EmissionDelayBenchmark {
                 let audioSamples = try converter.resampleBuffer(buffer)
 
                 // 1. TDT: get token timings.
-                var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+                var decoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
                 let tdtResult = try await asrManager.transcribe(wavFile, decoderState: &decoderState)
                 guard !tdtResult.text.isEmpty,
                     let tokenTimings = tdtResult.tokenTimings,

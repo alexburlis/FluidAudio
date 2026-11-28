@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import os
 
 /// Model registry configuration for downloading models and datasets
 /// Handles both registry URL and proxy configuration
@@ -20,32 +21,32 @@ public enum ModelRegistry {
         }
     }
 
-    // MARK: - Registry URL Configuration
+    // MARK: - Registry URL & Override Configuration
 
-    // Mutable static for runtime configuration. nonisolated(unsafe) because it's
-    // typically set once at startup before any concurrent access.
-    nonisolated(unsafe) private static var _customBaseURL: String?
+    private struct ConfigurationState: Sendable {
+        var customBaseURL: String?
+        var repoOverrides: [String: String] = [:]
+        var revisionOverrides: [String: String] = [:]
+    }
+
+    private static let configuration = OSAllocatedUnfairLock(initialState: ConfigurationState())
 
     /// Base registry URL (default: HuggingFace)
     /// Can be overridden programmatically to use a different model registry or mirror.
     /// Priority: programmatic override → REGISTRY_URL env var → MODEL_REGISTRY_URL env var → default
     public static var baseURL: String {
         get {
-            _customBaseURL
+            configuration.withLock { $0.customBaseURL }
                 ?? ProcessInfo.processInfo.environment["REGISTRY_URL"]
                 ?? ProcessInfo.processInfo.environment["MODEL_REGISTRY_URL"]
                 ?? "https://huggingface.co"
         }
         set {
-            _customBaseURL = newValue
+            configuration.withLock { $0.customBaseURL = newValue }
         }
     }
 
     // MARK: - Repository Overrides
-
-    // Mutable static for runtime configuration, matching the `_customBaseURL` pattern above.
-    nonisolated(unsafe) private static var _repoOverrides: [String: String] = [:]
-    nonisolated(unsafe) private static var _revisionOverrides: [String: String] = [:]
 
     /// Maps upstream repository paths to alternates, e.g. a mirror under a different owner.
     ///
@@ -60,8 +61,8 @@ public enum ModelRegistry {
     ///         "FluidInference/parakeet-tdt-0.6b-v3-coreml": "DictionLabs/parakeet-tdt-0.6b-v3-coreml"
     ///     ]
     public static var repoOverrides: [String: String] {
-        get { _repoOverrides }
-        set { _repoOverrides = newValue }
+        get { configuration.withLock { $0.repoOverrides } }
+        set { configuration.withLock { $0.repoOverrides = newValue } }
     }
 
     /// Maps upstream repository paths to revisions available on a configured mirror.
@@ -75,16 +76,17 @@ public enum ModelRegistry {
     ///         "FluidInference/speaker-diarization-coreml": "main"
     ///     ]
     public static var revisionOverrides: [String: String] {
-        get { _revisionOverrides }
-        set { _revisionOverrides = newValue }
+        get { configuration.withLock { $0.revisionOverrides } }
+        set { configuration.withLock { $0.revisionOverrides = newValue } }
     }
 
     /// Applies `repoOverrides` to a repository path. Longest key wins, so a more specific
     /// mapping always beats a broader one regardless of dictionary ordering.
     static func mapRepoPath(_ repoPath: String) -> String {
-        guard !_repoOverrides.isEmpty else { return repoPath }
-        for from in _repoOverrides.keys.sorted(by: { $0.count > $1.count }) {
-            guard let to = _repoOverrides[from] else { continue }
+        let overrides = configuration.withLock { $0.repoOverrides }
+        guard !overrides.isEmpty else { return repoPath }
+        for from in overrides.keys.sorted(by: { $0.count > $1.count }) {
+            guard let to = overrides[from] else { continue }
             if repoPath == from {
                 return to
             }
@@ -97,8 +99,10 @@ public enum ModelRegistry {
 
     /// Resolve the revision for an original repository path before any path override.
     static func mapRevision(_ repoPath: String, default defaultRevision: String) -> String {
-        for from in _revisionOverrides.keys.sorted(by: { $0.count > $1.count }) {
-            guard let revision = _revisionOverrides[from] else { continue }
+        let overrides = configuration.withLock { $0.revisionOverrides }
+        guard !overrides.isEmpty else { return defaultRevision }
+        for from in overrides.keys.sorted(by: { $0.count > $1.count }) {
+            guard let revision = overrides[from] else { continue }
             if repoPath == from || repoPath.hasPrefix(from + "/") {
                 return revision
             }

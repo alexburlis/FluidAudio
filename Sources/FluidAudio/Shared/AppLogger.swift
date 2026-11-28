@@ -1,14 +1,10 @@
 import Foundation
 import OSLog
+import os
 
 /// Lightweight logger that writes to Unified Logging and, optionally, to console.
 /// Use this instead of `OSLog.Logger` so CLI runs can surface logs without `print`.
 public struct AppLogger: Sendable {
-    /// Default subsystem for all loggers in FluidAudio.
-    /// Keep this consistent; categories should vary per component.
-    /// Note: Set this before creating any logger instances.
-    nonisolated(unsafe) public static var defaultSubsystem: String = "com.fluidinference"
-
     public enum Level: Int, Sendable, Comparable {
         case debug = 0
         case info
@@ -23,11 +19,36 @@ public struct AppLogger: Sendable {
     }
 
     struct Configuration: Sendable, Equatable {
+        var defaultSubsystem: String = "com.fluidinference"
         var minimumLevel: Level = .debug
-        var mirrorsToConsole: Bool = true
+        var mirrorsToConsole: Bool = false
     }
 
     private static let configuration = OSAllocatedUnfairLock(initialState: Configuration())
+
+    private static func formatTimestamp(_ date: Date = Date()) -> String {
+        let interval = date.timeIntervalSince1970
+        var seconds = time_t(interval.rounded(.towardZero))
+        var millis = Int(((interval - Double(seconds)) * 1000.0).rounded(.towardZero))
+        if millis < 0 {
+            seconds -= 1
+            millis += 1000
+        }
+        var localTime = tm()
+        localtime_r(&seconds, &localTime)
+        return String(
+            format: "%02d:%02d:%02d.%03d",
+            localTime.tm_hour, localTime.tm_min, localTime.tm_sec, millis
+        )
+    }
+
+    /// Default subsystem for all loggers in FluidAudio.
+    /// Keep this consistent; categories should vary per component.
+    /// Note: Set this before creating any logger instances.
+    public static var defaultSubsystem: String {
+        get { configuration.withLock { $0.defaultSubsystem } }
+        set { configuration.withLock { $0.defaultSubsystem = newValue } }
+    }
 
     /// Messages below this level are dropped from every sink (console and unified log).
     /// Defaults to `.debug`. Set once at startup, e.g. `.warning` to keep ASR debug
@@ -37,8 +58,9 @@ public struct AppLogger: Sendable {
         set { configuration.withLock { $0.minimumLevel = newValue } }
     }
 
-    /// When `false`, nothing is written to stderr; messages go to the unified log only
-    /// (message text is private there unless a debugger is attached). Defaults to `true`.
+    /// When `false` (default), nothing is written to stderr; messages go to the unified log
+    /// only (where interpolated strings are private unless a debugger is attached). CLI
+    /// entry points can opt in by setting this to `true`.
     public static var mirrorsToConsole: Bool {
         get { configuration.withLock { $0.mirrorsToConsole } }
         set { configuration.withLock { $0.mirrorsToConsole = newValue } }
@@ -53,7 +75,7 @@ public struct AppLogger: Sendable {
         let config = configuration.withLock { $0 }
         guard level >= config.minimumLevel else { return Route(osLog: false, console: false) }
         #if DEBUG
-        // Debug builds mirror everything to the console instead of os_log.
+        // Debug builds mirror everything to the console when console mirroring is enabled.
         return config.mirrorsToConsole ? Route(osLog: false, console: true) : Route(osLog: true, console: false)
         #else
         return Route(osLog: true, console: config.mirrorsToConsole && level >= .warning)
@@ -78,45 +100,47 @@ public struct AppLogger: Sendable {
 
     // MARK: - Public API
 
-    public func debug(_ message: String) {
+    public func debug(_ message: @autoclosure () -> String) {
         log(.debug, message)
     }
 
-    public func info(_ message: String) {
+    public func info(_ message: @autoclosure () -> String) {
         log(.info, message)
     }
 
-    public func notice(_ message: String) {
+    public func notice(_ message: @autoclosure () -> String) {
         log(.notice, message)
     }
 
-    public func warning(_ message: String) {
+    public func warning(_ message: @autoclosure () -> String) {
         log(.warning, message)
     }
 
-    public func error(_ message: String) {
+    public func error(_ message: @autoclosure () -> String) {
         log(.error, message)
     }
 
-    public func fault(_ message: String) {
+    public func fault(_ message: @autoclosure () -> String) {
         log(.fault, message)
     }
 
     // MARK: - Console Mirroring
-    private func log(_ level: Level, _ message: String) {
+    private func log(_ level: Level, _ message: () -> String) {
         let route = AppLogger.route(for: level)
+        guard route.osLog || route.console else { return }
+        let evaluated = message()
         if route.osLog {
             switch level {
-            case .debug: osLogger.debug("\(message)")
-            case .info: osLogger.info("\(message)")
-            case .notice: osLogger.notice("\(message)")
-            case .warning: osLogger.warning("\(message)")
-            case .error: osLogger.error("\(message)")
-            case .fault: osLogger.fault("\(message)")
+            case .debug: osLogger.debug("\(evaluated)")
+            case .info: osLogger.info("\(evaluated)")
+            case .notice: osLogger.notice("\(evaluated)")
+            case .warning: osLogger.warning("\(evaluated)")
+            case .error: osLogger.error("\(evaluated)")
+            case .fault: osLogger.fault("\(evaluated)")
             }
         }
         if route.console {
-            logToConsole(level, message)
+            logToConsole(level, evaluated)
         }
     }
 
@@ -140,9 +164,7 @@ public struct AppLogger: Sendable {
     }
 
     private func logToConsoleSynchronously(level: Level, category: String, message: String) {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "HH:mm:ss.SSS"
-        let timestamp = dateFormatter.string(from: Date())
+        let timestamp = Self.formatTimestamp()
         let levelLabel: String
         switch level {
         case .debug: levelLabel = "DEBUG"

@@ -419,12 +419,12 @@ final class ChunkProcessorEdgeCaseTests: XCTestCase {
 
     // MARK: - Stateless Decoder Validation Tests
 
-    func testDecoderStateResetImplementation() {
+    func testDecoderStateResetImplementation() throws {
         // Test that TdtDecoderState.reset() properly clears internal buffers
         // Each chunk should get a fresh decoder state via TdtDecoderState.make()
 
-        let decoderState1 = TdtDecoderState.make()
-        let decoderState2 = TdtDecoderState.make()
+        let decoderState1 = try TdtDecoderState.make()
+        let decoderState2 = try TdtDecoderState.make()
 
         // Both should be independent instances
         XCTAssertNotNil(decoderState1)

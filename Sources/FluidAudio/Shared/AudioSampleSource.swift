@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public protocol AudioSampleSource: Sendable {
     var sampleCount: Int { get }
@@ -31,11 +32,35 @@ public struct ArrayAudioSampleSource: AudioSampleSource {
         guard clampedOffset < samples.count else { return }
         let available = min(samples.count - clampedOffset, count)
         samples.withUnsafeBufferPointer { pointer in
+            guard let baseAddress = pointer.baseAddress else { return }
             destination.update(
-                from: pointer.baseAddress!.advanced(by: clampedOffset),
+                from: baseAddress.advanced(by: clampedOffset),
                 count: available
             )
         }
+    }
+}
+
+private final class TemporaryFileCleanupToken: Sendable {
+    private let url: URL
+    private let cleaned = OSAllocatedUnfairLock(initialState: false)
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func cleanup() {
+        let shouldRemove = cleaned.withLock { alreadyCleaned -> Bool in
+            guard !alreadyCleaned else { return false }
+            alreadyCleaned = true
+            return true
+        }
+        guard shouldRemove else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    deinit {
+        cleanup()
     }
 }
 
@@ -51,23 +76,23 @@ public struct DiskBackedAudioSampleSource: AudioSampleSource {
 
     private let mappedData: Data
     private let encoding: Encoding
-    /// A temporary file to delete in `cleanup()`; nil when the source maps
-    /// the caller's own file.
-    private let temporaryFileURL: URL?
+    /// Automatically deletes the temporary file on explicit `cleanup()` or when
+    /// the last copy of this source is released; nil when mapping caller's own file.
+    private let temporaryFileCleanup: TemporaryFileCleanupToken?
 
     public let sampleCount: Int
 
     init(mappedData: Data, fileURL: URL) {
         self.mappedData = mappedData
         self.encoding = .float32
-        self.temporaryFileURL = fileURL
+        self.temporaryFileCleanup = TemporaryFileCleanupToken(url: fileURL)
         self.sampleCount = mappedData.count / MemoryLayout<Float>.stride
     }
 
     init(pcm16MappedWav mappedData: Data, dataOffset: Int, sampleCount: Int) {
         self.mappedData = mappedData
         self.encoding = .pcm16(dataOffset: dataOffset)
-        self.temporaryFileURL = nil
+        self.temporaryFileCleanup = nil
         self.sampleCount = sampleCount
     }
 
@@ -82,17 +107,19 @@ public struct DiskBackedAudioSampleSource: AudioSampleSource {
         guard clampedOffset < sampleCount else { return }
         let available = min(sampleCount - clampedOffset, count)
         mappedData.withUnsafeBytes { rawBuffer in
+            guard let rawBase = rawBuffer.baseAddress else { return }
             switch encoding {
             case .float32:
-                let floatBuffer = rawBuffer.bindMemory(to: Float.self)
-                destination.update(
-                    from: floatBuffer.baseAddress!.advanced(by: clampedOffset),
-                    count: available
-                )
+                let byteOffset = clampedOffset * MemoryLayout<Float>.stride
+                let byteCount = available * MemoryLayout<Float>.stride
+                guard byteOffset + byteCount <= rawBuffer.count else { return }
+                memcpy(destination, rawBase.advanced(by: byteOffset), byteCount)
             case .pcm16(let dataOffset):
                 // The data chunk may sit at an odd byte offset relative to the
                 // page; load each sample unaligned.
-                let base = rawBuffer.baseAddress!.advanced(by: dataOffset + clampedOffset * 2)
+                let byteOffset = dataOffset + clampedOffset * 2
+                guard byteOffset + available * 2 <= rawBuffer.count else { return }
+                let base = rawBase.advanced(by: byteOffset)
                 let scale = Float(1) / 32768
                 for index in 0..<available {
                     let sample = base.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
@@ -103,12 +130,7 @@ public struct DiskBackedAudioSampleSource: AudioSampleSource {
     }
 
     public func cleanup() {
-        guard let temporaryFileURL else { return }
-        do {
-            try FileManager.default.removeItem(at: temporaryFileURL)
-        } catch {
-            // Silently ignore cleanup failures; temporary directory will be purged eventually.
-        }
+        temporaryFileCleanup?.cleanup()
     }
 }
 

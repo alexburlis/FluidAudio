@@ -39,6 +39,10 @@ public enum ANEMemoryUtils {
         dataType: MLMultiArrayDataType,
         zeroClear: Bool = true
     ) throws -> MLMultiArray {
+        guard shape.allSatisfy({ $0.intValue >= 0 }) else {
+            throw ANEMemoryError.invalidShape
+        }
+
         // Calculate element size
         let elementSize = getElementSize(for: dataType)
 
@@ -72,19 +76,22 @@ public enum ANEMemoryUtils {
             memset(pointer, 0, alignedBytes)
         }
 
-        // Create MLMultiArray with aligned memory
-        let array = try MLMultiArray(
-            dataPointer: pointer,
-            shape: shape,
-            dataType: dataType,
-            strides: strides,
-            deallocator: { bytes in
-                // `posix_memalign` requires `free` for cleanup; `deallocate()` would trap.
-                Darwin.free(bytes)
-            }
-        )
-
-        return array
+        // Create MLMultiArray with aligned memory; release buffer immediately if initialization throws.
+        do {
+            return try MLMultiArray(
+                dataPointer: pointer,
+                shape: shape,
+                dataType: dataType,
+                strides: strides,
+                deallocator: { bytes in
+                    // `posix_memalign` requires `free` for cleanup; `deallocate()` would trap.
+                    Darwin.free(bytes)
+                }
+            )
+        } catch {
+            Darwin.free(pointer)
+            throw error
+        }
     }
 
     /// Calculate optimal strides for ANE tile processing
@@ -113,6 +120,8 @@ public enum ANEMemoryUtils {
     /// Get element size in bytes for a given data type
     public static func getElementSize(for dataType: MLMultiArrayDataType) -> Int {
         switch dataType {
+        case .int8:
+            return 1
         case .float16:
             return 2
         case .float32, .float:
@@ -126,7 +135,9 @@ public enum ANEMemoryUtils {
         }
     }
 
-    /// Create a zero-copy view of an MLMultiArray slice
+    /// Create a zero-copy view of an MLMultiArray slice.
+    /// Retains the backing `array` for the lifetime of the returned view so dropping the
+    /// caller's reference to `array` cannot cause a use-after-free.
     public static func createZeroCopyView(
         from array: MLMultiArray,
         offset: Int,
@@ -153,41 +164,125 @@ public enum ANEMemoryUtils {
             shape: shape,
             dataType: array.dataType,
             strides: viewStrides,
-            deallocator: nil  // No deallocation for views
+            deallocator: { _ in
+                withExtendedLifetime(array) {}
+            }
         )
     }
 
-    /// Convert a float32 MLMultiArray to float16 with ANE-aligned memory.
+    /// Convert a float32 MLMultiArray to float16 with ANE-aligned memory,
+    /// respecting both input and ANE-padded output strides.
     public static func convertToFloat16(_ input: MLMultiArray) throws -> MLMultiArray {
         guard input.dataType == .float32 else {
             throw ANEMemoryError.unsupportedDataType
         }
 
+        let shape = input.shape.map { $0.intValue }
+        let srcStrides = input.strides.map { $0.intValue }
         let float16Array = try createAlignedArray(
             shape: input.shape,
             dataType: .float16,
-            zeroClear: false
+            zeroClear: true
         )
 
-        let sourcePtr = input.dataPointer.bindMemory(to: Float.self, capacity: input.count)
+        guard !shape.isEmpty, input.count > 0 else {
+            return float16Array
+        }
 
-        var sourceBuffer = vImage_Buffer(
-            data: sourcePtr,
-            height: 1,
-            width: vImagePixelCount(input.count),
-            rowBytes: input.count * MemoryLayout<Float>.stride
-        )
+        let dstStrides = float16Array.strides.map { $0.intValue }
+        let ndim = shape.count
+        let innerLength = shape[ndim - 1]
 
-        let destPtr = float16Array.dataPointer.bindMemory(to: UInt16.self, capacity: input.count)
+        // Fast path: 1D array or identical stride layouts with contiguous innermost elements.
+        if (ndim == 1 || srcStrides == dstStrides), srcStrides[ndim - 1] == 1, dstStrides[ndim - 1] == 1 {
+            let elementsToConvert = ndim == 1 ? innerLength : srcStrides[0] * shape[0]
+            var sourceBuffer = vImage_Buffer(
+                data: input.dataPointer,
+                height: 1,
+                width: vImagePixelCount(elementsToConvert),
+                rowBytes: elementsToConvert * MemoryLayout<Float>.stride
+            )
+            var destBuffer = vImage_Buffer(
+                data: float16Array.dataPointer,
+                height: 1,
+                width: vImagePixelCount(elementsToConvert),
+                rowBytes: elementsToConvert * MemoryLayout<UInt16>.stride
+            )
+            vImageConvert_PlanarFtoPlanar16F(&sourceBuffer, &destBuffer, 0)
+            return float16Array
+        }
 
-        var destBuffer = vImage_Buffer(
-            data: destPtr,
-            height: 1,
-            width: vImagePixelCount(input.count),
-            rowBytes: input.count * MemoryLayout<UInt16>.stride
-        )
+        // General stride-aware conversion across outer dimensions so ANE tile padding
+        // on innermost dimensions (% 16 != 0) lands at exact padded offsets.
+        let srcPtr = input.dataPointer
+        let dstPtr = float16Array.dataPointer
+        let srcInnerStride = srcStrides[ndim - 1]
+        let dstInnerStride = dstStrides[ndim - 1]
+        let outerCount = shape.dropLast().reduce(1, *)
+        var indices = [Int](repeating: 0, count: max(0, ndim - 1))
 
-        vImageConvert_PlanarFtoPlanar16F(&sourceBuffer, &destBuffer, 0)
+        for _ in 0..<outerCount {
+            var srcElemOffset = 0
+            var dstElemOffset = 0
+            for d in 0..<(ndim - 1) {
+                srcElemOffset += indices[d] * srcStrides[d]
+                dstElemOffset += indices[d] * dstStrides[d]
+            }
+
+            if srcInnerStride == 1 && dstInnerStride == 1 {
+                var sourceBuffer = vImage_Buffer(
+                    data: srcPtr.advanced(by: srcElemOffset * MemoryLayout<Float>.stride),
+                    height: 1,
+                    width: vImagePixelCount(innerLength),
+                    rowBytes: innerLength * MemoryLayout<Float>.stride
+                )
+                var destBuffer = vImage_Buffer(
+                    data: dstPtr.advanced(by: dstElemOffset * MemoryLayout<UInt16>.stride),
+                    height: 1,
+                    width: vImagePixelCount(innerLength),
+                    rowBytes: innerLength * MemoryLayout<UInt16>.stride
+                )
+                vImageConvert_PlanarFtoPlanar16F(&sourceBuffer, &destBuffer, 0)
+            } else {
+                var rowFloats = [Float](repeating: 0, count: innerLength)
+                var rowHalfs = [UInt16](repeating: 0, count: innerLength)
+                for i in 0..<innerLength {
+                    let byteOffset = (srcElemOffset + i * srcInnerStride) * MemoryLayout<Float>.stride
+                    rowFloats[i] = srcPtr.loadUnaligned(fromByteOffset: byteOffset, as: Float.self)
+                }
+                rowFloats.withUnsafeMutableBytes { srcRaw in
+                    rowHalfs.withUnsafeMutableBytes { dstRaw in
+                        var sourceBuffer = vImage_Buffer(
+                            data: srcRaw.baseAddress,
+                            height: 1,
+                            width: vImagePixelCount(innerLength),
+                            rowBytes: innerLength * MemoryLayout<Float>.stride
+                        )
+                        var destBuffer = vImage_Buffer(
+                            data: dstRaw.baseAddress,
+                            height: 1,
+                            width: vImagePixelCount(innerLength),
+                            rowBytes: innerLength * MemoryLayout<UInt16>.stride
+                        )
+                        vImageConvert_PlanarFtoPlanar16F(&sourceBuffer, &destBuffer, 0)
+                    }
+                }
+                for i in 0..<innerLength {
+                    let byteOffset = (dstElemOffset + i * dstInnerStride) * MemoryLayout<UInt16>.stride
+                    dstPtr.storeBytes(of: rowHalfs[i], toByteOffset: byteOffset, as: UInt16.self)
+                }
+            }
+
+            var carry = ndim - 2
+            while carry >= 0 {
+                indices[carry] += 1
+                if indices[carry] < shape[carry] {
+                    break
+                }
+                indices[carry] = 0
+                carry -= 1
+            }
+        }
 
         return float16Array
     }

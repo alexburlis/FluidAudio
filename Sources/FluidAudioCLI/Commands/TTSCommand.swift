@@ -837,7 +837,7 @@ public struct TTS {
         let models = try await AsrModels.downloadAndLoad()
         let asrManager = AsrManager(config: .default)
         try await asrManager.loadModels(models)
-        var decoderState = TdtDecoderState.make(
+        var decoderState = try TdtDecoderState.make(
             decoderLayers: await asrManager.decoderLayerCount)
         let result = try await asrManager.transcribe(promptURL, decoderState: &decoderState)
         let transcript = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1057,7 +1057,7 @@ public struct TTS {
                     let asr = AsrManager()
                     try await asr.loadModels(asrModels)
 
-                    var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+                    var decoderState = try TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
                     let transcription = try await asr.transcribe(outURL, decoderState: &decoderState)
                     asrHypothesis = transcription.text
 
@@ -1220,7 +1220,7 @@ public struct TTS {
                 let asr = AsrManager()
                 try await asr.loadModels(asrModels)
 
-                var decoderState = TdtDecoderState.make(
+                var decoderState = try TdtDecoderState.make(
                     decoderLayers: await asr.decoderLayerCount)
                 let transcription = try await asr.transcribe(
                     outURL, decoderState: &decoderState)

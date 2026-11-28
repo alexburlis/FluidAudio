@@ -664,7 +664,7 @@ enum TranscribeCommand {
 
             let audioFileURL = URL(fileURLWithPath: audioFile)
             logger.info("Transcribing file: \(audioFileURL) ...")
-            var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+            var decoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
             let startTime = Date()
 
             let customVocabularySamples: [Float]?

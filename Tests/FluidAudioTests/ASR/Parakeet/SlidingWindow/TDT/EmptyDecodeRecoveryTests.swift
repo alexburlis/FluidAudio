@@ -57,7 +57,7 @@ final class EmptyDecodeRecoveryTests: XCTestCase {
     /// visible sequence but tokens suppressed before the cutoff: the window
     /// decoded fine and those tokens are seam evidence. Not a blank.
     func testWindowWithOnlySuppressedTokensIsNotBlank() throws {
-        var hypothesis = TdtHypothesis(decState: TdtDecoderState.make())
+        var hypothesis = TdtHypothesis(decState: try TdtDecoderState.make())
         XCTAssertTrue(AsrManager.isWholeWindowBlank(hypothesis))
         hypothesis.suppressedTokens = [506, 768]
         hypothesis.suppressedTimestamps = [140, 143]
@@ -70,8 +70,8 @@ final class EmptyDecodeRecoveryTests: XCTestCase {
     /// The energy gate is a non-silence test, so what the ladder coaxes out of
     /// music or noise must clear a confidence bar before it replaces the empty
     /// decode. Genuine recoveries score about 0.9 over dozens of tokens.
-    func testRecoveryMustBeCredible() {
-        var hypothesis = TdtHypothesis(decState: TdtDecoderState.make())
+    func testRecoveryMustBeCredible() throws {
+        var hypothesis = TdtHypothesis(decState: try TdtDecoderState.make())
         XCTAssertFalse(AsrManager.recoveryIsCredible(hypothesis), "nothing recovered")
         hypothesis.ySequence = [1, 2, 3, 4]
         hypothesis.tokenConfidences = [0.95, 0.9, 0.85, 0.99]

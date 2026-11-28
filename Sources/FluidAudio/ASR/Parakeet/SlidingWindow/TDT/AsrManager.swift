@@ -238,8 +238,9 @@ public actor AsrManager {
 
         // Use optimized memory copy
         audioSamples.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress, audioLength > 0 else { return }
             let destPtr = audioArray.dataPointer.bindMemory(to: Float.self, capacity: audioLength)
-            memcpy(destPtr, buffer.baseAddress!, audioLength * MemoryLayout<Float>.stride)
+            memcpy(destPtr, baseAddress, audioLength * MemoryLayout<Float>.stride)
         }
 
         // Pass the actual audio length, not the padded length

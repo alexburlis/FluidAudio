@@ -35,16 +35,28 @@ public struct AudioSourceFactory {
 
             let audioFile = try AVAudioFile(forReading: url)
             let inputFormat = audioFile.processingFormat
-            let targetFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: Double(targetSampleRate),
-                channels: 1,
-                interleaved: false
-            )!
+            guard
+                let targetFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: Double(targetSampleRate),
+                    channels: 1,
+                    interleaved: false
+                )
+            else {
+                throw AudioSourceError.processingFailed(
+                    "Invalid target audio format for sample rate \(targetSampleRate)Hz"
+                )
+            }
 
             let tempURL = try makeTemporaryURL()
             guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
                 throw AudioSourceError.processingFailed("Failed to create temporary audio buffer at \(tempURL.path)")
+            }
+            var ownsTempFile = true
+            defer {
+                if ownsTempFile {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
             }
 
             let handle = try FileHandle(forWritingTo: tempURL)
@@ -82,6 +94,7 @@ public struct AudioSourceFactory {
 
             let mappedData = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
             let source = DiskBackedAudioSampleSource(mappedData: mappedData, fileURL: tempURL)
+            ownsTempFile = false
 
             if source.sampleCount != totalSamples {
                 logger.warning(

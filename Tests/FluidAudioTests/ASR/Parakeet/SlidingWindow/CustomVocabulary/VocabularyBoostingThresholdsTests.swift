@@ -28,7 +28,7 @@ final class VocabularyBoostingThresholdsTests: XCTestCase {
         try await asr.loadModels(try await AsrModels.downloadAndLoad())
         let ctcModels = try await CtcModels.downloadAndLoad()
         let samples = try AudioConverter().resampleAudioFile(url)
-        var state = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+        var state = try TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
         let result = try await asr.transcribe(samples, decoderState: &state)
         let timings = try XCTUnwrap(result.tokenTimings)
         XCTAssertTrue(result.text.lowercased().contains("help them out"), result.text)

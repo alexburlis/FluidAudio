@@ -44,8 +44,8 @@ final class BlasIndexAndHypothesisTests: XCTestCase {
 
     // MARK: - TdtHypothesis
 
-    func testHypothesisEmptyProperties() {
-        let state = TdtDecoderState.make()
+    func testHypothesisEmptyProperties() throws {
+        let state = try TdtDecoderState.make()
         var hypothesis = TdtHypothesis(decState: state)
         hypothesis.ySequence = []
         hypothesis.timestamps = []
@@ -58,8 +58,8 @@ final class BlasIndexAndHypothesisTests: XCTestCase {
         XCTAssertEqual(hypothesis.maxTimestamp, 0)
     }
 
-    func testHypothesisPopulatedProperties() {
-        let state = TdtDecoderState.make()
+    func testHypothesisPopulatedProperties() throws {
+        let state = try TdtDecoderState.make()
         var hypothesis = TdtHypothesis(decState: state)
         hypothesis.ySequence = [10, 20, 30]
         hypothesis.timestamps = [1, 5, 3]
@@ -72,8 +72,8 @@ final class BlasIndexAndHypothesisTests: XCTestCase {
         XCTAssertEqual(hypothesis.maxTimestamp, 5)
     }
 
-    func testHypothesisDestructured() {
-        let state = TdtDecoderState.make()
+    func testHypothesisDestructured() throws {
+        let state = try TdtDecoderState.make()
         var hypothesis = TdtHypothesis(decState: state)
         hypothesis.ySequence = [1, 2]
         hypothesis.timestamps = [10, 20]
@@ -85,8 +85,8 @@ final class BlasIndexAndHypothesisTests: XCTestCase {
         XCTAssertEqual(confidences, [0.5, 0.6])
     }
 
-    func testHypothesisLastTokenTracking() {
-        let state = TdtDecoderState.make()
+    func testHypothesisLastTokenTracking() throws {
+        let state = try TdtDecoderState.make()
         var hypothesis = TdtHypothesis(decState: state)
 
         XCTAssertNil(hypothesis.lastToken)

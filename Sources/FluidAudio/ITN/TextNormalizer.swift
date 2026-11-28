@@ -280,12 +280,26 @@ public final class TextNormalizer: Sendable {
     /// caller restores them via the returned map. Returns the (possibly)
     /// rewritten string and a sentinel→original map (empty when nothing was
     /// masked).
-    private func maskAmbiguousWords(in input: String) -> (masked: String, restore: [Character: String]) {
-        let words = input.split(separator: " ", omittingEmptySubsequences: true)
+    func maskAmbiguousWords(in input: String) -> (masked: String, restore: [Character: String]) {
+        // Scan whitespace-delimited words directly from `input` with their exact ranges
+        // so original whitespace (double spaces, tabs, newlines) is preserved byte-for-byte.
+        var wordRanges: [Range<String.Index>] = []
+        var cursor = input.startIndex
+        while cursor < input.endIndex {
+            while cursor < input.endIndex && input[cursor].isWhitespace {
+                cursor = input.index(after: cursor)
+            }
+            guard cursor < input.endIndex else { break }
+            let wordStart = cursor
+            while cursor < input.endIndex && !input[cursor].isWhitespace {
+                cursor = input.index(after: cursor)
+            }
+            wordRanges.append(wordStart..<cursor)
+        }
 
         // Quick check: are there any ambiguous words at all?
-        let hasAmbiguous = words.contains { word in
-            Self.ambiguousWords.contains(word.lowercased())
+        let hasAmbiguous = wordRanges.contains { range in
+            Self.ambiguousWords.contains(input[range].lowercased())
         }
         guard hasAmbiguous else {
             return (input, [:])
@@ -294,35 +308,39 @@ public final class TextNormalizer: Sendable {
         let tagger = NLTagger(tagSchemes: [.lexicalClass])
         tagger.string = input
 
-        var wordRanges: [Range<String.Index>] = []
-        var searchStart = input.startIndex
-        for word in words {
-            guard
-                let range = input.range(
-                    of: String(word),
-                    range: searchStart..<input.endIndex
-                )
-            else {
-                return (input, [:])
-            }
-            wordRanges.append(range)
-            searchStart = range.upperBound
+        // Collect existing Private Use Area scalars in `input` so generated sentinels
+        // never collide with user text containing PUA characters.
+        var usedScalars = Set<UInt32>()
+        for scalar in input.unicodeScalars where scalar.value >= 0xE000 && scalar.value <= 0xF8FF {
+            usedScalars.insert(scalar.value)
         }
 
-        var result: [String] = []
-        var restore: [Character: String] = [:]
-        // Private Use Area (U+E000…) — never appears in real ASR text and is
-        // passed through untouched by the native normalizer.
         var nextSentinel: UInt32 = 0xE000
-        for (index, word) in words.enumerated() {
+        func allocateSentinel() -> Character? {
+            while nextSentinel <= 0xF8FF {
+                let candidate = nextSentinel
+                nextSentinel += 1
+                if !usedScalars.contains(candidate), let scalar = UnicodeScalar(candidate) {
+                    usedScalars.insert(candidate)
+                    return Character(scalar)
+                }
+            }
+            return nil
+        }
+
+        var restore: [Character: String] = [:]
+        var masked = ""
+        masked.reserveCapacity(input.count)
+        var lastCopied = input.startIndex
+
+        for (index, wordRange) in wordRanges.enumerated() {
+            let word = input[wordRange]
             let wordLower = word.lowercased()
 
             guard Self.ambiguousWords.contains(wordLower) else {
-                result.append(String(word))
                 continue
             }
 
-            let wordRange = wordRanges[index]
             let tag = tagger.tag(at: wordRange.lowerBound, unit: .word, scheme: .lexicalClass).0
 
             // A noun/verb/adjective/adverb in a multi-word sentence is being used
@@ -332,7 +350,7 @@ public final class TextNormalizer: Sendable {
             let isNaturalLanguage = tag == .noun || tag == .verb || tag == .adjective || tag == .adverb
 
             let hasNumericOperands: Bool
-            if Self.numericInfixWords.contains(wordLower), index > 0, index + 1 < words.count {
+            if Self.numericInfixWords.contains(wordLower), index > 0, index + 1 < wordRanges.count {
                 let previousTag = tagger.tag(
                     at: wordRanges[index - 1].lowerBound,
                     unit: .word,
@@ -348,19 +366,21 @@ public final class TextNormalizer: Sendable {
                 hasNumericOperands = false
             }
 
-            if isNaturalLanguage && !hasNumericOperands && words.count > 1,
-                let scalar = UnicodeScalar(nextSentinel)
+            if isNaturalLanguage && !hasNumericOperands && wordRanges.count > 1,
+                let sentinel = allocateSentinel()
             {
-                let sentinel = Character(scalar)
-                nextSentinel += 1
+                masked.append(contentsOf: input[lastCopied..<wordRange.lowerBound])
+                masked.append(sentinel)
                 restore[sentinel] = String(word)
-                result.append(String(sentinel))
-            } else {
-                result.append(String(word))
+                lastCopied = wordRange.upperBound
             }
         }
 
-        return (result.joined(separator: " "), restore)
+        guard !restore.isEmpty else {
+            return (input, [:])
+        }
+        masked.append(contentsOf: input[lastCopied..<input.endIndex])
+        return (masked, restore)
     }
 
     /// Restore sentinel characters produced by ``maskAmbiguousWords(in:)``.

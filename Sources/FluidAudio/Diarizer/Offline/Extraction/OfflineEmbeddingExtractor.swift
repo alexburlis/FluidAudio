@@ -93,7 +93,7 @@ struct OfflineEmbeddingExtractor {
         embeddingModel: MLModel,
         pldaTransform: PLDATransform?,
         config: OfflineDiarizerConfig
-    ) {
+    ) throws {
         self.fbankModel = fbankModel
         self.embeddingModel = embeddingModel
         self.pldaTransform = pldaTransform
@@ -106,7 +106,9 @@ struct OfflineEmbeddingExtractor {
             let audioConstraint = audioInput.multiArrayConstraint
         else {
             logger.error("FBANK model is missing `audio` multiarray input; required for offline pipeline")
-            preconditionFailure("FBANK model must expose an `audio` MLMultiArray input")
+            throw OfflineDiarizationError.invalidConfiguration(
+                "FBANK model must expose an `audio` MLMultiArray input"
+            )
         }
         self.fbankInputName = "audio"
         let resolvedAudioSamples = OfflineEmbeddingExtractor.resolveElementCount(
@@ -130,7 +132,9 @@ struct OfflineEmbeddingExtractor {
             fbankOutput.type == .multiArray
         else {
             logger.error("FBANK model missing `fbank_features` multiarray output")
-            preconditionFailure("FBANK model must expose `fbank_features` multiarray output")
+            throw OfflineDiarizationError.invalidConfiguration(
+                "FBANK model must expose `fbank_features` multiarray output"
+            )
         }
         self.fbankOutputName = "fbank_features"
 
@@ -142,7 +146,9 @@ struct OfflineEmbeddingExtractor {
             fbankFeatureInput.type == .multiArray
         else {
             logger.error("Embedding model missing `fbank_features` multiarray input")
-            preconditionFailure("Embedding model must expose `fbank_features` multiarray input")
+            throw OfflineDiarizationError.invalidConfiguration(
+                "Embedding model must expose `fbank_features` multiarray input"
+            )
         }
         self.fbankFeatureName = "fbank_features"
 
@@ -151,7 +157,9 @@ struct OfflineEmbeddingExtractor {
             let weightConstraint = weightInput.multiArrayConstraint
         else {
             logger.error("Embedding model missing `weights` multiarray input")
-            preconditionFailure("Embedding model must expose `weights` MLMultiArray input")
+            throw OfflineDiarizationError.invalidConfiguration(
+                "Embedding model must expose `weights` MLMultiArray input"
+            )
         }
         self.weightInputName = "weights"
         let resolvedWeightFrames = OfflineEmbeddingExtractor.resolveElementCount(
@@ -173,7 +181,9 @@ struct OfflineEmbeddingExtractor {
 
         guard embeddingDescription.outputDescriptionsByName["embedding"] != nil else {
             logger.error("Embedding model missing `embedding` multiarray output")
-            preconditionFailure("Embedding model must expose `embedding` multiarray output")
+            throw OfflineDiarizationError.invalidConfiguration(
+                "Embedding model must expose `embedding` multiarray output"
+            )
         }
         self.embeddingOutputName = "embedding"
 

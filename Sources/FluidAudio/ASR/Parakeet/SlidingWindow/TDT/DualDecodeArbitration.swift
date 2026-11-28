@@ -500,7 +500,7 @@ extension ChunkProcessor {
         let emitTokensAfterFrame =
             layout.warmupSamples > 0 ? chunkStart / ASRConstants.samplesPerEncoderFrame : nil
 
-        var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+        var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
         decoderState.reset()
 
         let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =

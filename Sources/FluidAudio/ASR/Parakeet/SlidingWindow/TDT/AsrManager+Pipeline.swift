@@ -355,7 +355,7 @@ extension AsrManager {
             )
         }
 
-        let allLogProbs = try ctcHeadLogProbs(from: logits, blankId: models.version.blankId)
+        let allLogProbs = try Self.ctcHeadLogProbs(from: logits, blankId: models.version.blankId)
         guard !allLogProbs.isEmpty else { return ([], 0) }
 
         let sampleCount = min(max(audioSampleCount, 0), ASRConstants.maxModelSamples)
@@ -368,7 +368,7 @@ extension AsrManager {
         return (trimmed, frameDuration)
     }
 
-    private func ctcHeadLogProbs(
+    static func ctcHeadLogProbs(
         from output: MLMultiArray,
         blankId: Int
     ) throws -> [[Float]] {
@@ -379,33 +379,80 @@ extension AsrManager {
 
         let timeSteps: Int
         let vocabularySize: Int
-        let index: (Int, Int) -> [NSNumber]
+        let timeStride: Int
+        let tokenStride: Int
         if rank == 3 {
             timeSteps = output.shape[1].intValue
             vocabularySize = output.shape[2].intValue
-            index = { time, token in [0, time, token].map { NSNumber(value: $0) } }
+            timeStride = output.strides[1].intValue
+            tokenStride = output.strides[2].intValue
         } else {
             vocabularySize = output.shape[1].intValue
             timeSteps = output.shape[3].intValue
-            index = { time, token in [0, token, 0, time].map { NSNumber(value: $0) } }
+            tokenStride = output.strides[1].intValue
+            timeStride = output.strides[3].intValue
         }
         guard timeSteps > 0, vocabularySize > 0 else { return [] }
 
-        let temperature = ContextBiasingConstants.ctcTemperature
+        let invTemperature = 1.0 / ContextBiasingConstants.ctcTemperature
         let blankBias = ContextBiasingConstants.blankBias
         var result = [[Float]]()
         result.reserveCapacity(timeSteps)
 
+        let rawPtr = output.dataPointer
+        let dataType = output.dataType
+        var logits = [Float](repeating: 0, count: vocabularySize)
+
         for time in 0..<timeSteps {
-            var logits = [Float]()
-            logits.reserveCapacity(vocabularySize)
-            for token in 0..<vocabularySize {
-                logits.append(output[index(time, token)].floatValue / temperature)
+            let timeBase = time * timeStride
+            var maximum = -Float.infinity
+
+            switch dataType {
+            case .float32:
+                let ptr = rawPtr.assumingMemoryBound(to: Float.self)
+                for token in 0..<vocabularySize {
+                    let value = ptr[timeBase + token * tokenStride] * invTemperature
+                    logits[token] = value
+                    if value > maximum { maximum = value }
+                }
+            case .float16:
+                let ptr = rawPtr.assumingMemoryBound(to: Float16.self)
+                for token in 0..<vocabularySize {
+                    let value = Float(ptr[timeBase + token * tokenStride]) * invTemperature
+                    logits[token] = value
+                    if value > maximum { maximum = value }
+                }
+            case .float64:
+                let ptr = rawPtr.assumingMemoryBound(to: Double.self)
+                for token in 0..<vocabularySize {
+                    let value = Float(ptr[timeBase + token * tokenStride]) * invTemperature
+                    logits[token] = value
+                    if value > maximum { maximum = value }
+                }
+            default:
+                for token in 0..<vocabularySize {
+                    let index: [NSNumber] =
+                        rank == 3
+                        ? [0, NSNumber(value: time), NSNumber(value: token)]
+                        : [0, NSNumber(value: token), 0, NSNumber(value: time)]
+                    let value = output[index].floatValue * invTemperature
+                    logits[token] = value
+                    if value > maximum { maximum = value }
+                }
             }
 
-            let maximum = logits.max() ?? 0
-            let logSum = logf(logits.reduce(0) { $0 + expf($1 - maximum) })
-            var row = logits.map { ($0 - maximum) - logSum }
+            if !maximum.isFinite {
+                maximum = 0
+            }
+            var expSum: Float = 0
+            for token in 0..<vocabularySize {
+                expSum += expf(logits[token] - maximum)
+            }
+            let logSum = logf(expSum)
+            var row = [Float](repeating: 0, count: vocabularySize)
+            for token in 0..<vocabularySize {
+                row[token] = (logits[token] - maximum) - logSum
+            }
             if blankBias != 0, row.indices.contains(blankId) {
                 row[blankId] -= blankBias
             }

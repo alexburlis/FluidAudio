@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -34,8 +35,15 @@ struct CentroidDissimilarity {
         : data(input),
           dimension(dim),
           count(sampleCount),
-          centroidStorage(sampleCount > 1 ? static_cast<size_t>((sampleCount - 1) * dim) : 0u),
-          members(sampleCount > 0 ? static_cast<size_t>(2 * sampleCount - 1) : 0u, 0) {
+          centroidStorage(
+              sampleCount > 1
+                  ? static_cast<size_t>(sampleCount - 1) * static_cast<size_t>(dim)
+                  : 0u),
+          members(
+              sampleCount > 0
+                  ? static_cast<size_t>(sampleCount) * 2u - 1u
+                  : 0u,
+              0) {
         for (t_index i = 0; i < count; ++i) {
             members[static_cast<size_t>(i)] = 1;
         }
@@ -209,11 +217,29 @@ fastcluster_wrapper_status fastcluster_compute_centroid_linkage(
     if (dimension == 0) {
         return FASTCLUSTER_WRAPPER_INVALID_ARGUMENT;
     }
-    if (pointCount > static_cast<size_t>(MAX_INDEX) || dimension > static_cast<size_t>(MAX_INDEX)) {
+    const size_t maxIndex = static_cast<size_t>(MAX_INDEX);
+    // Internal merge node indices reach `2 * pointCount - 2` in `t_index`, so
+    // `2 * pointCount - 1` must fit in `MAX_INDEX` without signed overflow.
+    const size_t maxPointCount = (maxIndex + 1u) / 2u;
+    if (pointCount > maxPointCount || dimension > maxIndex) {
         return FASTCLUSTER_WRAPPER_INDEX_OVERFLOW;
     }
 
-    const size_t requiredLength = (pointCount > 1) ? (pointCount - 1) * 4 : 0;
+    const size_t maxSize = std::numeric_limits<size_t>::max();
+    if (pointCount > 1) {
+        const size_t mergeCount = pointCount - 1;
+        if (mergeCount > maxSize / dimension || mergeCount > maxSize / 4u) {
+            return FASTCLUSTER_WRAPPER_INDEX_OVERFLOW;
+        }
+        // Guard pointer offset arithmetic for `data` (`pointCount * dimension`)
+        // and `centroidStorage` allocation byte size (`mergeCount * dimension * sizeof(t_float)`).
+        if (pointCount > maxSize / dimension ||
+            mergeCount * dimension > maxSize / sizeof(t_float)) {
+            return FASTCLUSTER_WRAPPER_INDEX_OVERFLOW;
+        }
+    }
+
+    const size_t requiredLength = (pointCount > 1) ? (pointCount - 1) * 4u : 0u;
     if (dendrogramLength < requiredLength) {
         return FASTCLUSTER_WRAPPER_OUTPUT_TOO_SMALL;
     }

@@ -30,6 +30,9 @@ public struct TdtDecoderState: Sendable {
     ///   - tdtCtc110m model: 1 layer
     ///   Default of 2 matches the most common Parakeet TDT architecture (v2/v3)
     public init(decoderLayers: Int = 2) throws {
+        guard decoderLayers > 0 else {
+            throw ANEMemoryUtils.ANEMemoryError.invalidShape
+        }
         // Use ANE-aligned arrays for optimal performance
         let decoderHiddenSize = ASRConstants.decoderHiddenSize
         hiddenState = try ANEMemoryUtils.createAlignedArray(
@@ -46,15 +49,11 @@ public struct TdtDecoderState: Sendable {
         cellState.resetData(to: 0)
     }
 
-    /// Create decoder state with specified number of LSTM layers (cannot throw).
+    /// Create decoder state with specified number of LSTM layers.
     /// - Parameter decoderLayers: Number of decoder LSTM layers (default: 2)
     ///   Default of 2 matches v2/v3 models. Use 1 for tdtCtc110m.
-    public static func make(decoderLayers: Int = 2) -> TdtDecoderState {
-        do {
-            return try TdtDecoderState(decoderLayers: decoderLayers)
-        } catch {
-            fatalError("Failed to allocate decoder state: \(error)")
-        }
+    public static func make(decoderLayers: Int = 2) throws -> TdtDecoderState {
+        try TdtDecoderState(decoderLayers: decoderLayers)
     }
 
     mutating func update(from decoderOutput: MLFeatureProvider) {

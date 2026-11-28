@@ -86,7 +86,7 @@ final class AsrManagerTests: XCTestCase {
     func testDecoderStateInitialization() async throws {
         // Decoder state is now managed explicitly by callers via TdtDecoderState.make()
         // No initialization needed from AsrManager
-        let state = TdtDecoderState.make()
+        let state = try TdtDecoderState.make()
         XCTAssertNotNil(state, "Decoder state should be created successfully")
     }
 

@@ -933,7 +933,7 @@ struct ChunkProcessor {
                 let worker = workers[workerIndex]
 
                 group.addTask {
-                    var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+                    var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
                     decoderState.reset()
 
                     let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
@@ -2234,7 +2234,7 @@ struct ChunkProcessor {
         language: Language?
     ) async throws -> [TokenWindow] {
         for placement in probe.placements {
-            var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+            var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
             decoderState.reset()
             let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
                 try await transcribeChunk(

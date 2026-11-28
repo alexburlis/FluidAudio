@@ -72,7 +72,7 @@ final class KokoroAneAsrRoundtripTests: XCTestCase {
             try wav.write(to: url)
             defer { try? FileManager.default.removeItem(at: url) }
 
-            var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+            var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
             let transcription = try await asr.transcribe(url, decoderState: &decoderState)
 
             if phrase.isStressOnly {

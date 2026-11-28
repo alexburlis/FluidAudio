@@ -322,7 +322,7 @@ enum UnifiedBenchmark {
             let tdtModels = try await AsrModels.downloadAndLoad(version: .v3)
             let asr = AsrManager(config: .default)
             try await asr.loadModels(tdtModels)
-            var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+            var decoderState = try TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
             let tdtStart = Date()
             let tdtResult = try await asr.transcribe(samples, decoderState: &decoderState)
             let tdtSeconds = Date().timeIntervalSince(tdtStart)
@@ -417,7 +417,7 @@ enum UnifiedBenchmark {
                 let uniText = try await batch.transcribe(samples)
                 uniProc += Date().timeIntervalSince(uniStart)
 
-                var decoderState = TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
+                var decoderState = try TdtDecoderState.make(decoderLayers: await asr.decoderLayerCount)
                 let tdtStart = Date()
                 let tdtText = try await asr.transcribe(samples, decoderState: &decoderState).text
                 tdtProc += Date().timeIntervalSince(tdtStart)

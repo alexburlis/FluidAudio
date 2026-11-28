@@ -157,13 +157,17 @@ public final class ANEMemoryOptimizer {
 
 /// Extension for MLMultiArray to enable zero-copy operations
 extension MLMultiArray {
-    /// Prefetch data to Neural Engine (iOS 17+/macOS 14+)
+    /// Touch the first and last backing bytes to fault pages in without boxing `NSNumber` objects.
     public func prefetchToNeuralEngine() {
-        // Trigger ANE prefetch by accessing first and last elements
-        // This causes the ANE to initiate DMA transfer
-        if count > 0 {
-            _ = self[0]
-            _ = self[count - 1]
+        guard count > 0, !shape.isEmpty, !strides.isEmpty else { return }
+        let elementSize = ANEMemoryUtils.getElementSize(for: dataType)
+        let backingElements = max(count, strides[0].intValue * shape[0].intValue)
+        let totalBytes = backingElements * elementSize
+        guard totalBytes > 0 else { return }
+        let base = dataPointer
+        _ = base.load(as: UInt8.self)
+        if totalBytes > 1 {
+            _ = base.load(fromByteOffset: totalBytes - 1, as: UInt8.self)
         }
     }
 }

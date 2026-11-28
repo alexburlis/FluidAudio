@@ -631,7 +631,7 @@ public class FLEURSBenchmark {
                 )
                 // Measure only inference time for accurate RTFx calculation
                 let url = URL(fileURLWithPath: sample.audioPath)
-                var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+                var decoderState = try TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
                 let inferenceStartTime = Date()
 
                 // Use script filtering if language is supported
@@ -1258,7 +1258,7 @@ extension FLEURSBenchmark {
 
         // Measure only inference time for accurate RTFx calculation
         let url = URL(fileURLWithPath: sample.audioPath)
-        var decoderState = TdtDecoderState.make()
+        var decoderState = try TdtDecoderState.make()
         let inferenceStartTime = Date()
         let result = try await asrManager.transcribe(url, decoderState: &decoderState)
         let processingTime = Date().timeIntervalSince(inferenceStartTime)

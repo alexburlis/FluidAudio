@@ -133,7 +133,7 @@ final class Phonon25Tests: XCTestCase {
         for (name, expected) in fixtures {
             let url = URL(fileURLWithPath: fixtureDirectory).appendingPathComponent(name)
             let samples = try AudioConverter().resampleAudioFile(url)
-            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            var state = try TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
             let result = try await manager.transcribe(samples, decoderState: &state)
             XCTAssertTrue(result.text.lowercased().contains(expected), "\(name): \(result.text)")
         }

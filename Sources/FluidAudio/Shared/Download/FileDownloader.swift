@@ -911,7 +911,9 @@ enum FileDownloader {
         if FileManager.default.fileExists(atPath: partialURL.path) {
             try FileManager.default.removeItem(at: partialURL)
         }
-        FileManager.default.createFile(atPath: partialURL.path, contents: nil)
+        guard FileManager.default.createFile(atPath: partialURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: partialURL.path])
+        }
         let output = try FileHandle(forWritingTo: partialURL)
         defer { try? output.close() }
 
@@ -1219,7 +1221,9 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
             let appending = http.statusCode == 206
             do {
                 if !FileManager.default.fileExists(atPath: destination.path) {
-                    FileManager.default.createFile(atPath: destination.path, contents: nil)
+                    guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+                        throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: destination.path])
+                    }
                 }
                 let handle = try FileHandle(forWritingTo: destination)
                 if appending {

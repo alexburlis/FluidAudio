@@ -1500,7 +1500,7 @@ public enum TtsBenchmarkCommand {
             return AsrLoop(
                 label: "parakeet-tdt",
                 transcribeOne: { url in
-                    var state = TdtDecoderState.make(decoderLayers: layers)
+                    var state = try TdtDecoderState.make(decoderLayers: layers)
                     let r = try await asr.transcribe(url, decoderState: &state)
                     return r.text
                 },
