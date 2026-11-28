@@ -167,6 +167,25 @@ public enum ContextBiasingConstants {
     /// - Used in: `VocabularyRescorer.isPartialTermSpan(spanWords:termForms:)`
     public static let partialTermMinMissingLength: Int = 3
 
+    /// Shortest one-word term form eligible for the extended-word lookalike guard.
+    ///
+    /// Prevents short names and acronyms ("Mark", "May", "Will", "Max", "Mac") from overwriting
+    /// longer ordinary words that contain them at an edge ("market", "maybe", "willing", "maximum").
+    ///
+    /// - Value: `3` characters
+    /// - Used in: `VocabularyRescorer.isExtendedTermWordSpan(spanWords:termForms:)`
+    public static let extendedTermMinFormLength: Int = 3
+
+    /// Fewest extra characters a recognized word must add beyond a one-word term form to count
+    /// as a distinct extended word rather than a plural, possessive, or single-letter typo.
+    ///
+    /// "market" adds "et" (+2) and "marking" adds "ing" (+3) to "Mark", while "dillions" (+1)
+    /// and "Mark's" (+1 after compacting) stay candidates.
+    ///
+    /// - Value: `2` characters
+    /// - Used in: `VocabularyRescorer.isExtendedTermWordSpan(spanWords:termForms:)`
+    public static let extendedTermMinExtraLength: Int = 2
+
     /// Lowest TDT token confidence at which a transcript word counts as confidently heard.
     ///
     /// A vocabulary term gets no context bias against a span whose words were all heard this

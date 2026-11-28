@@ -54,7 +54,35 @@ final class VocabularyLookalikeSpanTests: XCTestCase {
     func testLookalikeCoversPartialAndRhymingSpans() {
         XCTAssertTrue(isLookalike("speech", ["paraspeech"]))
         XCTAssertTrue(isLookalike("million", ["dillion"]))
+        XCTAssertTrue(isLookalike("market", ["mark"]))
         XCTAssertFalse(isLookalike("fair speech", ["paraspeech"]))
         XCTAssertFalse(isLookalike("superbass", ["supabase"]))
+    }
+
+    func testExtendedOrdinaryWordContainingShortTermIsLookalike() {
+        // Real AMI meeting roster regression: "Mark" overwrote "market" and "marking".
+        XCTAssertTrue(isLookalike("market", ["mark"]))
+        XCTAssertTrue(isLookalike("marking", ["mark"]))
+        XCTAssertTrue(isLookalike("marked", ["mark"]))
+        XCTAssertTrue(isLookalike("marker", ["mark"]))
+        XCTAssertTrue(isLookalike("benchmark", ["mark"]))
+        XCTAssertTrue(isLookalike("the market", ["mark"]))
+        XCTAssertTrue(isLookalike("maybe", ["may"]))
+        XCTAssertTrue(isLookalike("willing", ["will"]))
+        XCTAssertTrue(isLookalike("billing", ["bill"]))
+        XCTAssertTrue(isLookalike("maximum", ["max"]))
+        XCTAssertTrue(isLookalike("artist", ["art"]))
+        XCTAssertTrue(isLookalike("machine", ["mac"]))
+    }
+
+    func testInflectionsAliasesAndMultiWordResemblanceStayCandidates() {
+        XCTAssertFalse(isLookalike("marks", ["mark"]))
+        XCTAssertFalse(isLookalike("mark's", ["mark"]))
+        XCTAssertFalse(isLookalike("dillions", ["dillion"]))
+        XCTAssertFalse(isLookalike("joneses", ["jones"]))
+        XCTAssertFalse(isLookalike("market", ["mark", "market"]))
+        XCTAssertFalse(isLookalike("market smith", ["mark smith", "mark"]))
+        XCTAssertFalse(isLookalike("annal star", ["alastair"]))
+        XCTAssertFalse(isLookalike("dirk mengfeld", ["dirk meinfeld"]))
     }
 }

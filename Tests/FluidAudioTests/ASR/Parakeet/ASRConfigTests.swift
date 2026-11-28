@@ -63,4 +63,32 @@ final class ASRConfigTests: XCTestCase {
         XCTAssertEqual(minimumGap, 0.5)
         XCTAssertTrue(realignment)
     }
+
+    func testModelAdaptationViaTdtConfigPreservesProductionMeetingSettingsWithoutDualDecode() async {
+        let config = ASRConfig(
+            melChunkContext: false,
+            dualDecodeArbitration: false,
+            seamGapRepair: true,
+            seamGapRepairMinGapSeconds: 0.5,
+            seamTimingRealignment: true
+        )
+        let adaptedTdt = TdtConfig(blankId: 3072)
+        let adapted = config.replacing(tdtConfig: adaptedTdt)
+        XCTAssertEqual(adapted.tdtConfig.blankId, 3072)
+        XCTAssertEqual(adapted.melChunkContextOverride, false)
+        XCTAssertFalse(adapted.dualDecodeArbitration)
+        XCTAssertTrue(adapted.seamGapRepair)
+        XCTAssertEqual(adapted.seamGapRepairMinGapSeconds, 0.5)
+        XCTAssertTrue(adapted.seamTimingRealignment)
+
+        let manager = AsrManager(config: adapted)
+        let dualDecode = await manager.dualDecodeArbitration
+        let gapRepair = await manager.seamGapRepair
+        let minimumGap = await manager.seamGapRepairMinGapSeconds
+        let realignment = await manager.seamTimingRealignment
+        XCTAssertFalse(dualDecode)
+        XCTAssertTrue(gapRepair)
+        XCTAssertEqual(minimumGap, 0.5)
+        XCTAssertTrue(realignment)
+    }
 }

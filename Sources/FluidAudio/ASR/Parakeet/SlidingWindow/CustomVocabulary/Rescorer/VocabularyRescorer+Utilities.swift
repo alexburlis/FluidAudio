@@ -17,12 +17,63 @@ extension VocabularyRescorer {
     }
 
     /// True when a recognized span only looks like the term in spelling and is another word:
-    /// it covers part of the term (``isPartialTermSpan(spanWords:termForms:)``) or rhymes with
-    /// it but starts with another sound (``isRhymingWordSpan(spanWords:termForms:)``).
+    /// it covers part of the term (``isPartialTermSpan(spanWords:termForms:)``), extends a
+    /// one-word term into a longer word (``isExtendedTermWordSpan(spanWords:termForms:)``),
+    /// or rhymes with it but starts with another sound (``isRhymingWordSpan(spanWords:termForms:)``).
     /// Replacing such a span changes what was said.
     static func isLookalikeSpan(spanWords: [String], termForms: [String]) -> Bool {
         isPartialTermSpan(spanWords: spanWords, termForms: termForms)
+            || isExtendedTermWordSpan(spanWords: spanWords, termForms: termForms)
             || isRhymingWordSpan(spanWords: spanWords, termForms: termForms)
+    }
+
+    /// True when a recognized span contains an ordinary word that strictly extends a one-word
+    /// term form at its start or end ("market", "marking", "benchmark" for "Mark"; "maybe" for
+    /// "May"; "willing" for "Will"), so replacing it would discard spoken syllables.
+    ///
+    /// Single-character suffixes (`"s"` in `"dillions"` or `"Mark's"`) and sibilant `"-es"`
+    /// plurals stay candidates. A span that matches any form/alias verbatim, or closely
+    /// resembles a multi-word form of the same term ("market smith" for "Mark Smith"), is kept.
+    static func isExtendedTermWordSpan(spanWords: [String], termForms: [String]) -> Bool {
+        let words = spanWords.map(compactForm).filter { !$0.isEmpty }
+        let compactForms = termForms.map(compactForm).filter { !$0.isEmpty }
+        guard !words.isEmpty, !compactForms.isEmpty else { return false }
+        let joined = words.joined()
+        guard !compactForms.contains(joined) else { return false }
+
+        let relations = termForms.map { extendedWordRelation(of: words, joined: joined, toNormalizedForm: $0) }
+        return relations.contains(.partial) && !relations.contains(.resembles)
+    }
+
+    private static func extendedWordRelation(
+        of words: [String], joined: String, toNormalizedForm normalizedForm: String
+    ) -> EdgeRelation {
+        let compact = compactForm(normalizedForm)
+        guard !compact.isEmpty else { return .unrelated }
+
+        if normalizedForm.contains(" ") {
+            return stringSimilarity(joined, compact) >= 0.75 ? .resembles : .unrelated
+        }
+
+        let minimumForm = ContextBiasingConstants.extendedTermMinFormLength
+        let minimumExtra = ContextBiasingConstants.extendedTermMinExtraLength
+        guard compact.count >= minimumForm else { return .unrelated }
+
+        let extends = words.contains { word in
+            guard word.count - compact.count >= minimumExtra else { return false }
+            if word.hasPrefix(compact) {
+                let suffix = String(word.dropFirst(compact.count))
+                return !isSibilantPluralSuffix(suffix, for: compact)
+            }
+            return word.hasSuffix(compact)
+        }
+        return extends ? .partial : .unrelated
+    }
+
+    private static func isSibilantPluralSuffix(_ suffix: String, for form: String) -> Bool {
+        guard suffix == "es" else { return false }
+        return form.hasSuffix("s") || form.hasSuffix("x") || form.hasSuffix("z")
+            || form.hasSuffix("ch") || form.hasSuffix("sh")
     }
 
     /// True when a recognized span is an ordinary word that only covers the start or end of a

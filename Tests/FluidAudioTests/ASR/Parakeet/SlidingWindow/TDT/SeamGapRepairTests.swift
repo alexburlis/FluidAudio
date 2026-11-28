@@ -85,6 +85,17 @@ final class SeamGapRepairTests: XCTestCase {
         XCTAssertEqual(config.seamGapRepairMinGapSeconds, 0.5)
     }
 
+    func testMinGapFramesFollowsThresholdForSpacedVocabularies() {
+        XCTAssertEqual(ChunkProcessor.seamGapMinGapFrames(minGapSeconds: 0.5, spliceSafeTokenIds: safeIds), 6)
+        XCTAssertEqual(ChunkProcessor.seamGapMinGapFrames(minGapSeconds: 1.5, spliceSafeTokenIds: safeIds), 18)
+        XCTAssertEqual(ChunkProcessor.seamGapMinGapFrames(minGapSeconds: 3.0, spliceSafeTokenIds: safeIds), 37)
+    }
+
+    func testMinGapFramesClampsUnspacedVocabularyToFullWindowFloor() {
+        XCTAssertEqual(ChunkProcessor.seamGapMinGapFrames(minGapSeconds: 0.5, spliceSafeTokenIds: nil), 18)
+        XCTAssertEqual(ChunkProcessor.seamGapMinGapFrames(minGapSeconds: 3.0, spliceSafeTokenIds: nil), 37)
+    }
+
     // MARK: - In-gap filtering
 
     func testOnlyTokensStrictlyInsideGapAreKept() {
