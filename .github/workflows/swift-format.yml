@@ -2,16 +2,20 @@ name: Swift Format
 
 on:
   pull_request:
+    branches: [main, "2.0"]
+
+permissions:
+  contents: read
 
 jobs:
   swift-format:
     runs-on: macos-15
-    
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: swift-actions/setup-swift@v3
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9 # v3
         with:
           swift-version: "6.1"
 
