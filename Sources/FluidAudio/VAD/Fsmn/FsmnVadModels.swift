@@ -76,15 +76,6 @@ public struct FsmnVadModels: Sendable {
     }
 
     private static func modelsRootDirectory() -> URL {
-        let fm = FileManager.default
-        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            return
-                appSupport
-                .appendingPathComponent("FluidAudio", isDirectory: true)
-                .appendingPathComponent("Models", isDirectory: true)
-        }
-        return fm.temporaryDirectory
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
+        MLModelConfigurationUtils.defaultModelsDirectory()
     }
 }

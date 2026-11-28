@@ -24,9 +24,19 @@ public enum MLModelConfigurationUtils {
         // and REGRESSED RTFx 126.6 → 93.3 (-26%) on a 1h LS test-clean
         // bench. The hints trigger re-specialization that lands ops less
         // optimally for our static-shape graph. Don't re-enable without
-        // re-benching. See /Users/hanweng/Documents/voicelink/results/
-        // for the full investigation.
+        // re-benching.
         return config
+    }
+
+    /// Canonical FluidAudio base directory under Application Support
+    /// (`~/Library/Application Support/FluidAudio/`). Falls back safely to
+    /// `FileManager.default.temporaryDirectory/FluidAudio/` if Application Support
+    /// is unavailable.
+    public static func defaultBaseDirectory() -> URL {
+        let base =
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("FluidAudio", isDirectory: true)
     }
 
     /// Default models directory under Application Support.
@@ -35,11 +45,7 @@ public enum MLModelConfigurationUtils {
     ///   returns `~/Library/Application Support/FluidAudio/Models/`.
     /// - Returns: URL for the models directory.
     public static func defaultModelsDirectory(for repo: Repo? = nil) -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        var url =
-            base
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
+        var url = defaultBaseDirectory().appendingPathComponent("Models", isDirectory: true)
         if let repo {
             url = url.appendingPathComponent(repo.folderName, isDirectory: true)
         }

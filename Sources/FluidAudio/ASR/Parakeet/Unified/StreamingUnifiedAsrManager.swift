@@ -180,13 +180,7 @@ public actor StreamingUnifiedAsrManager {
         }
 
         let repo = config.family.repo
-        let modelsBaseDir =
-            directory
-            ?? FileManager.default.urls(
-                for: .applicationSupportDirectory, in: .userDomainMask
-            ).first!
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
+        let modelsBaseDir = directory ?? MLModelConfigurationUtils.defaultModelsDirectory()
 
         let cacheDir = modelsBaseDir.appendingPathComponent(repo.folderName)
         // Each [L,C,R] tier is a distinct encoder bundle (the attention mask is

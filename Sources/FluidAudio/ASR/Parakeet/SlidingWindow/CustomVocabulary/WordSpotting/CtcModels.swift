@@ -315,14 +315,7 @@ extension CtcModels {
     /// - Parameter variant: Which CTC model variant (default: .ctc110m).
     /// - Returns: The default cache directory for the specified variant.
     public static func defaultCacheDirectory(for variant: CtcModelVariant = .ctc110m) -> URL {
-        let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask
-        ).first!
-        return
-            appSupport
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
-            .appendingPathComponent(variant.repo.folderName, isDirectory: true)
+        MLModelConfigurationUtils.defaultModelsDirectory(for: variant.repo)
     }
 
     /// Directory holding the `tokenizer.json` that matches CTC models loaded from `directory`: that directory,

@@ -138,10 +138,6 @@ public actor CuaS1FormsManager {
     }
 
     private static func defaultCacheDirectory() -> URL {
-        let manager = FileManager.default
-        let base =
-            manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? manager.temporaryDirectory
-        return base.appendingPathComponent("FluidAudio/Models", isDirectory: true)
+        MLModelConfigurationUtils.defaultModelsDirectory()
     }
 }

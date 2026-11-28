@@ -421,13 +421,7 @@ public actor StreamingEouAsrManager {
     }
 
     private static func defaultCacheDirectory() -> URL {
-        let applicationSupportURL = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask
-        ).first!
-        return
-            applicationSupportURL
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
+        MLModelConfigurationUtils.defaultModelsDirectory()
             .appendingPathComponent("parakeet-eou-streaming", isDirectory: true)
     }
 

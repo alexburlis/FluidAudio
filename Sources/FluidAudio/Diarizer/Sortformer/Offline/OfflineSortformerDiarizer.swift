@@ -176,13 +176,7 @@ extension OfflineSortformerModels {
     ) async throws -> OfflineSortformerModels {
         let start = Date()
 
-        let directory: URL
-        if let cache = cacheDirectory {
-            directory = cache
-        } else {
-            directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("FluidAudio/Models")
-        }
+        let directory = cacheDirectory ?? MLModelConfigurationUtils.defaultModelsDirectory()
 
         let bundle = ModelNames.Sortformer.offlineBundle(precision: config.precision)
         logger.info("Downloading offline Sortformer model: \(bundle)...")

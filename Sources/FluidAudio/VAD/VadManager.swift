@@ -147,10 +147,7 @@ public actor VadManager {
     }
 
     private func getDefaultBaseDirectory() -> URL {
-        let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask
-        ).first!
-        return appSupport.appendingPathComponent("FluidAudio", isDirectory: true)
+        MLModelConfigurationUtils.defaultBaseDirectory()
     }
 
     internal func processChunk(_ audioChunk: [Float], inputState: VadState? = nil) async throws -> VadResult {

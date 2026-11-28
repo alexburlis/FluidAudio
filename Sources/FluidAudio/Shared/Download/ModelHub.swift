@@ -62,10 +62,8 @@ public enum ModelHub {
         let fm = FileManager.default
 
         // ASR, VAD, Diarization models
-        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let modelsDir = appSupport.appendingPathComponent("FluidAudio/Models")
-            try? fm.removeItem(at: modelsDir)
-        }
+        let modelsDir = MLModelConfigurationUtils.defaultModelsDirectory()
+        try? fm.removeItem(at: modelsDir)
 
         // TTS models (Kokoro, PocketTTS, Supertonic3, StyleTTS2).
         #if os(macOS)

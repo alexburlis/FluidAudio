@@ -14,9 +14,28 @@ public struct OfflineDiarizerModels: Sendable {
 
     public let compilationDuration: TimeInterval
 
+    /// Individual CoreML bundles loaded for offline speaker diarization.
+    public enum Component: String, CaseIterable, Sendable {
+        case segmentation
+        case fbank
+        case embedding
+        case pldaRho
+
+        public var fileName: String {
+            switch self {
+            case .segmentation: return ModelNames.OfflineDiarizer.segmentationPath
+            case .fbank: return ModelNames.OfflineDiarizer.fbankPath
+            case .embedding: return ModelNames.OfflineDiarizer.embeddingPath
+            case .pldaRho: return ModelNames.OfflineDiarizer.pldaRhoPath
+            }
+        }
+    }
+
     private static let logger = AppLogger(category: "OfflineDiarizerModels")
 
-    private static func loadPLDAPsi(from directory: URL) throws -> [Double] {
+    /// Decode the PLDA `psi` diagonal vector from `plda-parameters.json` located inside
+    /// `directory` (or one of the legacy speaker-diarization subdirectories beneath it).
+    public static func loadPLDAPsi(from directory: URL) throws -> [Double] {
         let candidatePaths = [
             directory.appendingPathComponent("plda-parameters.json", isDirectory: false),
             directory.appendingPathComponent("speaker-diarization/plda-parameters.json", isDirectory: false),
@@ -40,10 +59,11 @@ public struct OfflineDiarizerModels: Sendable {
             throw OfflineDiarizationError.processingFailed("Failed to decode PLDA psi parameters")
         }
 
-        let floatCount = decoded.count / MemoryLayout<Float>.size
-        guard floatCount > 0 else {
-            throw OfflineDiarizationError.processingFailed("PLDA psi tensor is empty")
+        let floatSize = MemoryLayout<Float>.size
+        guard !decoded.isEmpty, decoded.count % floatSize == 0 else {
+            throw OfflineDiarizationError.processingFailed("PLDA psi tensor has invalid byte length \(decoded.count)")
         }
+        let floatCount = decoded.count / floatSize
 
         var floats = [Float](repeating: 0, count: floatCount)
         _ = floats.withUnsafeMutableBytes { destination in
@@ -73,6 +93,63 @@ public struct OfflineDiarizerModels: Sendable {
 
     public static func defaultModelsDirectory() -> URL {
         MLModelConfigurationUtils.defaultModelsDirectory()
+    }
+
+    /// Load compiled offline diarization CoreML bundles and PLDA `psi` parameters directly from
+    /// a local repository directory without contacting HuggingFace or `ModelHub`.
+    ///
+    /// - Parameters:
+    ///   - directory: Directory containing `Segmentation.mlmodelc`, `FBank.mlmodelc`,
+    ///     `Embedding.mlmodelc`, `PldaRho.mlmodelc`, and `plda-parameters.json`.
+    ///   - configuration: Configuration for segmentation, embedding, and PLDA-rho models.
+    ///     Defaults to `MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)`.
+    ///   - fbankConfiguration: Configuration for `FBank.mlmodelc`.
+    ///     Defaults to `MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuOnly)`.
+    ///   - speechComponentEmbeddingModel: Optional secondary speech-component embedding model.
+    ///   - loadModel: Optional custom loader hook `(Component, URL, MLModelConfiguration) throws -> MLModel`
+    ///     for wrapping individual `MLModel(contentsOf:configuration:)` calls (for example, diagnostics).
+    /// - Returns: Loaded `OfflineDiarizerModels` instance.
+    public static func loadLocal(
+        from directory: URL,
+        configuration: MLModelConfiguration? = nil,
+        fbankConfiguration: MLModelConfiguration? = nil,
+        speechComponentEmbeddingModel: MLModel? = nil,
+        loadModel: ((Component, URL, MLModelConfiguration) throws -> MLModel)? = nil
+    ) throws -> OfflineDiarizerModels {
+        let loadStart = Date()
+        let inferenceConfig =
+            configuration ?? MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuAndNeuralEngine)
+        let fbankConfig =
+            fbankConfiguration ?? MLModelConfigurationUtils.defaultConfiguration(computeUnits: .cpuOnly)
+        let loader: (Component, URL, MLModelConfiguration) throws -> MLModel =
+            loadModel ?? { _, url, config in
+                try MLModel(contentsOf: url, configuration: config)
+            }
+
+        func loadComponent(_ component: Component, config: MLModelConfiguration) throws -> MLModel {
+            let modelURL = directory.appendingPathComponent(component.fileName, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: modelURL.path) else {
+                throw OfflineDiarizationError.modelNotLoaded(component.fileName)
+            }
+            return try loader(component, modelURL, config)
+        }
+
+        let segmentation = try loadComponent(.segmentation, config: inferenceConfig)
+        let fbank = try loadComponent(.fbank, config: fbankConfig)
+        let embedding = try loadComponent(.embedding, config: inferenceConfig)
+        let pldaRho = try loadComponent(.pldaRho, config: inferenceConfig)
+        let pldaPsi = try loadPLDAPsi(from: directory)
+
+        let compilationDuration = Date().timeIntervalSince(loadStart)
+        return OfflineDiarizerModels(
+            segmentationModel: segmentation,
+            fbankModel: fbank,
+            embeddingModel: embedding,
+            pldaRhoModel: pldaRho,
+            pldaPsi: pldaPsi,
+            compilationDuration: compilationDuration,
+            speechComponentEmbeddingModel: speechComponentEmbeddingModel
+        )
     }
 
     public static func load(

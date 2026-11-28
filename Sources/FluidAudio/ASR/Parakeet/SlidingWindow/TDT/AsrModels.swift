@@ -589,6 +589,12 @@ extension AsrModels {
             }
         }
 
+        if !ModelHub.offlineMode {
+            // Ensure the vocabulary JSON is present when ModelHub fetched missing bundles (#748).
+            try await ensureVocabularyDownloaded(
+                version: version, encoderPrecision: encoderPrecision, targetDir: directory)
+        }
+
         let asrModels = AsrModels(
             encoder: encoderModel,
             preprocessor: preprocessorModel,
@@ -862,13 +868,9 @@ extension AsrModels {
         let resolvedEncoder = try resolvedEncoderComputeUnits(
             for: version, configuration: (configuration ?? defaultConfiguration()).computeUnits,
             requested: encoderComputeUnits)
-        let targetDir = try await download(
-            to: directory,
-            version: version,
-            encoderPrecision: encoderPrecision,
-            encoderComputeUnits: resolvedEncoder,
-            progressHandler: progressHandler
-        )
+        let targetDir = directory ?? defaultCacheDirectory(for: version)
+        // `load` downloads any missing/incomplete bundles and vocabulary itself, so each
+        // CoreML model is compiled and loaded once instead of twice.
         return try await load(
             from: targetDir,
             configuration: configuration,

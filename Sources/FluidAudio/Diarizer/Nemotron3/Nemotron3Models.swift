@@ -147,10 +147,7 @@ public struct Nemotron3Models {
         progressHandler: ProgressHandler? = nil
     ) async throws -> Nemotron3Models {
         let repo = Repo.nemotron3Diarization
-        let base =
-            cacheDirectory
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("FluidAudio/Models")
+        let base = cacheDirectory ?? MLModelConfigurationUtils.defaultModelsDirectory()
         let repoDirectory = base.appendingPathComponent(repo.folderName)
         let bundlePath = "\(config.hubSubdirectory)/\(config.modelFileName)"
         let modelURL = repoDirectory.appendingPathComponent(bundlePath)

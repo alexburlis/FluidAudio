@@ -147,13 +147,7 @@ extension SortformerModels {
         let startTime = Date()
 
         // Determine cache directory
-        let directory: URL
-        if let cache = cacheDirectory {
-            directory = cache
-        } else {
-            directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("FluidAudio/Models")
-        }
+        let directory = cacheDirectory ?? MLModelConfigurationUtils.defaultModelsDirectory()
 
         // Determine which file to retrieve
         guard let bundle = ModelNames.Sortformer.bundle(for: config) else {

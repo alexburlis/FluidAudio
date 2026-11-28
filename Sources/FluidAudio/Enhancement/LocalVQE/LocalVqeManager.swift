@@ -130,7 +130,6 @@ public actor LocalVqeManager {
     }
 
     private static func defaultBaseDirectory() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("FluidAudio", isDirectory: true)
+        MLModelConfigurationUtils.defaultBaseDirectory()
     }
 }

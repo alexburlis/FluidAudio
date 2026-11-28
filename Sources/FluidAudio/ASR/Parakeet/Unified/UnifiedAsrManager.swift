@@ -163,13 +163,7 @@ public actor UnifiedAsrManager {
         }
 
         let repo = config.family.repo
-        let modelsBaseDir =
-            directory
-            ?? FileManager.default.urls(
-                for: .applicationSupportDirectory, in: .userDomainMask
-            ).first!
-            .appendingPathComponent("FluidAudio", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
+        let modelsBaseDir = directory ?? MLModelConfigurationUtils.defaultModelsDirectory()
 
         let cacheDir = modelsBaseDir.appendingPathComponent(repo.folderName)
 
