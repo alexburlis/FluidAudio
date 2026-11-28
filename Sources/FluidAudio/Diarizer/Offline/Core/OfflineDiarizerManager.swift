@@ -98,6 +98,9 @@ public final class OfflineDiarizerManager {
             await prewarmModelsIfNeeded(loadedModels)
             logger.info("Offline diarizer models loaded from \(targetDirectory.path)")
         } catch {
+            guard ModelHub.shouldRecoverFromLoadFailure(error, deleteDescription: "offline diarizer cache") else {
+                throw error
+            }
             logger.error(
                 "Initial offline diarizer model load failed: \(error.localizedDescription)")
             logger.info("Attempting fallback download and compilation")

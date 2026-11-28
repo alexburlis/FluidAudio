@@ -182,21 +182,29 @@ enum FileDownloader {
         file: RemoteFile,
         from repoRemotePath: String,
         at destination: URL,
+        within rootDirectory: URL? = nil,
         revision: String = "main",
         recoveringBlockedPaths: Bool,
         config: DownloadConfig = .default,
         configuration: URLSessionConfiguration? = nil,
         onBytes: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> Outcome {
-        let resolvedDestination = destination.standardizedFileURL.resolvingSymlinksInPath()
-        let destinationKey = resolvedDestination.path
+        guard ModelCache.isValidRelativePath(file.path) else {
+            throw DownloadError.invalidArtifact(path: file.path, reason: "unsafe repository path")
+        }
+        let standardizedDestination = destination.standardizedFileURL
+        if let rootDirectory {
+            try ModelCache.verifyContainment(of: standardizedDestination, inside: rootDirectory, label: file.path)
+        }
+        let destinationKey = standardizedDestination.resolvingSymlinksInPath().path
         try await destinationTransactionGate.acquire(destinationKey)
         do {
             try Task.checkCancellation()
             let outcome = try await ensureTransaction(
                 file: file,
                 from: repoRemotePath,
-                at: resolvedDestination,
+                at: standardizedDestination,
+                within: rootDirectory,
                 revision: revision,
                 recoveringBlockedPaths: recoveringBlockedPaths,
                 config: config,
@@ -215,6 +223,7 @@ enum FileDownloader {
         file: RemoteFile,
         from repoRemotePath: String,
         at destination: URL,
+        within rootDirectory: URL?,
         revision: String,
         recoveringBlockedPaths: Bool,
         config: DownloadConfig,
@@ -246,16 +255,21 @@ enum FileDownloader {
 
         let parentDir = destination.deletingLastPathComponent()
         if recoveringBlockedPaths {
-            // Create parent directory, removing any conflicting files in the path.
-            try ModelCache.createDirectoryRobustly(at: parentDir)
+            // Create parent directory, removing any conflicting files inside the cache boundary.
+            try ModelCache.createDirectoryRobustly(at: parentDir, within: rootDirectory)
         } else {
+            if let rootDirectory {
+                try ModelCache.verifyContainment(of: parentDir, inside: rootDirectory, allowEqual: true, label: file.path)
+            }
             try FileManager.default.createDirectory(
                 at: parentDir, withIntermediateDirectories: true)
         }
 
         // HuggingFace returns 500 for 0-byte files — create empty file locally.
         if file.size == 0 {
-            FileManager.default.createFile(atPath: destination.path, contents: Data())
+            guard FileManager.default.createFile(atPath: destination.path, contents: Data()) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: destination.path])
+            }
             return .createdEmpty
         }
 

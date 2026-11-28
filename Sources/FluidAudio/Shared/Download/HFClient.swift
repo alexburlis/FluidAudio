@@ -32,15 +32,47 @@ enum HFClient {
             ?? ProcessInfo.processInfo.environment["HUGGINGFACEHUB_API_TOKEN"]
     }
 
+    private static let logger = AppLogger(category: "HFClient")
+
     /// Create a URLRequest with optional auth header and timeout.
+    /// Only attaches `HF_TOKEN` when `url` is strictly HTTPS on the configured
+    /// registry origin (or `huggingface.co`), preventing token exfiltration across
+    /// untrusted origins or plaintext HTTP.
     static func authorizedRequest(
         url: URL, timeout: TimeInterval = DownloadConfig.default.timeout
     ) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: timeout)
-        if let token = huggingFaceToken {
+        if let token = huggingFaceToken, isTrustedAuthOrigin(url) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         return request
+    }
+
+    static func isSameHTTPSOrigin(_ candidate: URL, expected origin: URL) -> Bool {
+        guard candidate.scheme?.lowercased() == "https",
+            origin.scheme?.lowercased() == "https",
+            candidate.user == nil,
+            candidate.password == nil,
+            let candidateHost = candidate.host?.lowercased(), !candidateHost.isEmpty,
+            let expectedHost = origin.host?.lowercased(), !expectedHost.isEmpty
+        else {
+            return false
+        }
+        return candidateHost == expectedHost && (candidate.port ?? 443) == (origin.port ?? 443)
+    }
+
+    private static func isTrustedAuthOrigin(_ url: URL) -> Bool {
+        if let configuredBase = URL(string: ModelRegistry.baseURL),
+            isSameHTTPSOrigin(url, expected: configuredBase)
+        {
+            return true
+        }
+        if let defaultHF = URL(string: "https://huggingface.co"),
+            isSameHTTPSOrigin(url, expected: defaultHF)
+        {
+            return true
+        }
+        return false
     }
 
     /// The one place 429/503 responses are turned into
@@ -98,9 +130,18 @@ enum HFClient {
     ///
     /// Tolerates the RFC 8288 shapes a naive split breaks on: target URLs
     /// containing `,`/`;` (legal inside `<…>`), unquoted `rel=next`, and
-    /// multi-value `rel="next last"`. Returns nil when there is no next page.
-    static func nextPageURL(from response: HTTPURLResponse) -> URL? {
+    /// multi-value `rel="next last"`. Enforces strictly `https` and same-origin
+    /// against `expectedOrigin` (falling back to `response.url` or `ModelRegistry.baseURL`)
+    /// so an untrusted pagination header can never redirect `HF_TOKEN` to another host.
+    /// Returns nil when there is no valid next page.
+    static func nextPageURL(
+        from response: HTTPURLResponse,
+        expectedOrigin: URL? = nil
+    ) -> URL? {
         guard let link = response.value(forHTTPHeaderField: "Link") else { return nil }
+        guard let origin = expectedOrigin ?? response.url ?? URL(string: ModelRegistry.baseURL) else {
+            return nil
+        }
 
         var rest = Substring(link)
         while let start = rest.firstIndex(of: "<") {
@@ -124,7 +165,15 @@ enum HFClient {
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                     .split(separator: " ")
                 if relations.contains("next") {
-                    return URL(string: String(target))
+                    guard let candidate = URL(string: String(target), relativeTo: origin)?.absoluteURL else {
+                        return nil
+                    }
+                    guard isSameHTTPSOrigin(candidate, expected: origin) else {
+                        logger.warning(
+                            "Ignoring cross-origin or non-HTTPS pagination Link target: \(candidate.absoluteString)")
+                        return nil
+                    }
+                    return candidate
                 }
             }
 

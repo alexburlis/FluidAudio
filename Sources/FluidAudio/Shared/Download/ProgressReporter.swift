@@ -126,19 +126,22 @@ struct ProgressReporter: Sendable {
 /// Progress bookkeeping for a download loop whose files complete out of
 /// order (#853). The sequential loops thread `completedBytes` through as a
 /// plain running total; with a bounded task group that bookkeeping races, so
-/// this class owns the counters instead. Byte updates and file boundaries
-/// arrive from concurrent tasks; both the counter update and the handler
-/// call happen under one lock, so emissions stay ordered and
-/// `fractionCompleted` keeps the documented monotonic invariant.
+/// this class owns the counters instead. Counter updates happen under
+/// `OSAllocatedUnfairLock`, while `reporter.handler` is always invoked AFTER
+/// releasing the lock via a serialized latest-wins drain loop so emissions stay
+/// strictly monotonic without risking unfair-lock re-entry or deadlock.
 final class ConcurrentProgress: Sendable {
     private struct Counters {
         /// Cumulative bytes reported so far by each still-downloading file.
         var inFlightBytes: [Int: Int64] = [:]
         var completedBytes: Int64 = 0
         var completedFiles = 0
-        /// High-water mark; emissions below it are lifted to it so a file
+        /// High-water marks; emissions below them are lifted so a file
         /// boundary landing behind another file's live bytes never regresses.
+        var maxBytes: Int64 = 0
         var maxFraction = 0.0
+        var pendingProgress: DownloadProgress?
+        var isEmitting = false
     }
 
     private let state = OSAllocatedUnfairLock<Counters>(initialState: Counters())
@@ -165,12 +168,10 @@ final class ConcurrentProgress: Sendable {
     /// empty) and emit its boundary. Returns the new completed-file count
     /// for the caller's log cadence.
     func fileCompleted(fileIndex: Int, size: Int) -> Int {
-        state.withLock { counters in
+        enqueueAndDrain { counters in
             counters.inFlightBytes[fileIndex] = nil
             counters.completedBytes += Int64(max(0, size))
             counters.completedFiles += 1
-            emitLocked(&counters, phaseFiles: counters.completedFiles)
-            return counters.completedFiles
         }
     }
 
@@ -179,23 +180,55 @@ final class ConcurrentProgress: Sendable {
         // bytes would inflate the fraction mid-file and snap back at the
         // boundary. Mirrors the sequential loop's guard.
         guard totalBytes > 0 else { return }
-        state.withLock { counters in
-            counters.inFlightBytes[fileIndex] = bytesWritten
-            emitLocked(&counters, phaseFiles: counters.completedFiles)
+        _ = enqueueAndDrain { counters in
+            counters.inFlightBytes[fileIndex] = max(0, bytesWritten)
         }
     }
 
-    private func emitLocked(_ counters: inout Counters, phaseFiles: Int) {
-        let bytes = counters.completedBytes + counters.inFlightBytes.values.reduce(0, +)
-        let fraction =
-            reporter.downloadPhaseWeight
-            * ProgressReporter.downloadFraction(
-                completedBytes: bytes, totalBytes: totalBytes,
-                completedFiles: phaseFiles, totalFiles: totalFiles)
-        counters.maxFraction = max(counters.maxFraction, fraction)
-        reporter.handler?(
-            DownloadProgress(
+    private func enqueueAndDrain(_ update: @Sendable (inout Counters) -> Void) -> Int {
+        let handler = reporter.handler
+        let (completedFiles, shouldDrain) = state.withLock { counters -> (Int, Bool) in
+            update(&counters)
+            guard handler != nil else {
+                return (counters.completedFiles, false)
+            }
+            let rawBytes = counters.completedBytes + counters.inFlightBytes.values.reduce(0, +)
+            let clampedBytes = totalBytes > 0 ? min(max(rawBytes, 0), totalBytes) : max(rawBytes, 0)
+            counters.maxBytes = max(counters.maxBytes, clampedBytes)
+            let fraction =
+                reporter.downloadPhaseWeight
+                * ProgressReporter.downloadFraction(
+                    completedBytes: counters.maxBytes, totalBytes: totalBytes,
+                    completedFiles: counters.completedFiles, totalFiles: totalFiles)
+            counters.maxFraction = max(counters.maxFraction, fraction)
+            counters.pendingProgress = DownloadProgress(
                 fractionCompleted: counters.maxFraction,
-                phase: .downloading(completedFiles: phaseFiles, totalFiles: totalFiles)))
+                phase: .downloading(completedFiles: counters.completedFiles, totalFiles: totalFiles),
+                downloadedBytes: totalBytes > 0 ? counters.maxBytes : nil,
+                totalBytes: totalBytes > 0 ? totalBytes : nil
+            )
+            guard !counters.isEmitting else {
+                return (counters.completedFiles, false)
+            }
+            counters.isEmitting = true
+            return (counters.completedFiles, true)
+        }
+
+        guard shouldDrain, let handler else { return completedFiles }
+
+        while true {
+            let next: DownloadProgress? = state.withLock { counters in
+                guard let pending = counters.pendingProgress else {
+                    counters.isEmitting = false
+                    return nil
+                }
+                counters.pendingProgress = nil
+                return pending
+            }
+            guard let progress = next else { break }
+            handler(progress)
+        }
+
+        return completedFiles
     }
 }

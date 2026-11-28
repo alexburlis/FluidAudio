@@ -269,7 +269,7 @@ public enum ModelHub {
         }
     }
 
-    private static func shouldRecoverFromLoadFailure(
+    static func shouldRecoverFromLoadFailure(
         _ error: Error,
         deleteDescription: String
     ) -> Bool {
@@ -531,7 +531,7 @@ public enum ModelHub {
             if let sub = subPath, file.path.hasPrefix("\(sub)/") {
                 localPath = String(file.path.dropFirst(sub.count + 1))
             }
-            let destPath = repoPath.appendingPathComponent(localPath)
+            let destPath = try ModelCache.resolveContainedPath(localPath, inside: repoPath)
 
             let onBytes =
                 file.size > 0
@@ -548,6 +548,7 @@ public enum ModelHub {
                 file: file,
                 from: repo.remotePath,
                 at: destPath,
+                within: repoPath,
                 revision: revision,
                 recoveringBlockedPaths: true,
                 config: config,
@@ -741,7 +742,7 @@ public enum ModelHub {
         configuration: URLSessionConfiguration?,
         progress: ConcurrentProgress
     ) async throws {
-        let destPath = repoDirectory.appendingPathComponent(file.path)
+        let destPath = try ModelCache.resolveContainedPath(file.path, inside: repoDirectory)
 
         // Only stream live byte progress for files with a known size: an
         // unknown-size file (-1) carries zero weight in totalBytes, so its
@@ -756,6 +757,7 @@ public enum ModelHub {
             file: file,
             from: repo.remotePath,
             at: destPath,
+            within: repoDirectory,
             revision: revision,
             recoveringBlockedPaths: false,
             config: config,

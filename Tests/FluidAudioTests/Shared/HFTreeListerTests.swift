@@ -196,7 +196,7 @@ final class HFTreeListerTests: XCTestCase {
             var headers: [String: String] = [:]
             if let link { headers["Link"] = link }
             let response = HTTPURLResponse(
-                url: URL(string: "https://example.test")!, statusCode: 200,
+                url: URL(string: "https://hf.co")!, statusCode: 200,
                 httpVersion: "HTTP/1.1", headerFields: headers)!
             return HFClient.nextPageURL(from: response)?.absoluteString
         }

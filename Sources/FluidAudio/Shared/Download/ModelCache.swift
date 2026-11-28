@@ -90,7 +90,7 @@ enum ModelCache {
                 }
             if let bundle { listedBundles.insert(bundle) }
             listedFiles.insert(localPath)
-            let destination = repoPath.appendingPathComponent(localPath)
+            let destination = try resolveContainedPath(localPath, inside: repoPath)
             guard try hasMatchingContent(file, at: destination) else {
                 if let bundle {
                     invalidBundles.insert(bundle)
@@ -183,6 +183,82 @@ enum ModelCache {
         return String(remotePath.dropFirst(subPath.count + 1))
     }
 
+    /// Returns `true` when `relativePath` is a strictly relative repository path
+    /// containing no empty segments, leading/trailing slashes, backslashes, NUL
+    /// bytes, or `.`/`..` traversal segments.
+    static func isValidRelativePath(_ relativePath: String) -> Bool {
+        guard !relativePath.isEmpty,
+            !relativePath.hasPrefix("/"),
+            !relativePath.hasSuffix("/"),
+            !relativePath.contains("\0"),
+            !relativePath.contains("\\")
+        else {
+            return false
+        }
+        let segments = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        return segments.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    /// Resolve `relativePath` inside `rootDirectory`, rejecting traversal segments
+    /// and symlink-directory escapes outside `rootDirectory`.
+    static func resolveContainedPath(_ relativePath: String, inside rootDirectory: URL) throws -> URL {
+        guard isValidRelativePath(relativePath) else {
+            throw DownloadError.invalidArtifact(path: relativePath, reason: "unsafe repository path")
+        }
+        let root = rootDirectory.standardizedFileURL
+        let candidate = root.appendingPathComponent(relativePath).standardizedFileURL
+        try verifyContainment(of: candidate, inside: root, label: relativePath)
+        return candidate
+    }
+
+    /// Verify that `candidate` stays strictly within `rootDirectory` (lexically, and
+    /// for existing parent directories after resolving symlinks).
+    static func verifyContainment(
+        of candidate: URL,
+        inside rootDirectory: URL,
+        allowEqual: Bool = false,
+        label: String? = nil
+    ) throws {
+        let root = rootDirectory.standardizedFileURL
+        let standardizedCandidate = candidate.standardizedFileURL
+        let rootPath = root.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let isLexicallyContained =
+            standardizedCandidate.path.hasPrefix(rootPrefix)
+            || (allowEqual && standardizedCandidate.path == rootPath)
+        guard isLexicallyContained else {
+            throw DownloadError.invalidArtifact(
+                path: label ?? standardizedCandidate.path,
+                reason: "path escapes destination directory")
+        }
+
+        // Check that no pre-existing symlink directory along the parent chain redirects
+        // writes outside `rootDirectory`. (A leaf symlink file is allowed when its
+        // parent directory remains inside `rootDirectory`.)
+        let fm = FileManager.default
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedRootPath = resolvedRoot.path
+        let resolvedRootPrefix = resolvedRootPath.hasSuffix("/") ? resolvedRootPath : resolvedRootPath + "/"
+
+        var ancestor = allowEqual ? standardizedCandidate : standardizedCandidate.deletingLastPathComponent()
+        while ancestor.path.count >= rootPath.count {
+            if fm.fileExists(atPath: ancestor.path) {
+                let resolvedAncestor = ancestor.resolvingSymlinksInPath().standardizedFileURL.path
+                let contained =
+                    resolvedAncestor == resolvedRootPath || resolvedAncestor.hasPrefix(resolvedRootPrefix)
+                guard contained else {
+                    throw DownloadError.invalidArtifact(
+                        path: label ?? standardizedCandidate.path,
+                        reason: "symlink escapes destination directory")
+                }
+                break
+            }
+            let parent = ancestor.deletingLastPathComponent()
+            if parent.path == ancestor.path { break }
+            ancestor = parent
+        }
+    }
+
     /// Missing-file races are harmless; permission and other I/O errors still propagate.
     static func isMissingFile(_ error: Error) -> Bool {
         let error = error as NSError
@@ -233,17 +309,27 @@ enum ModelCache {
     ///
     /// - Parameter url: The directory path to create
     /// - Throws: Errors from FileManager if directory creation fails after cleanup
-    static func createDirectoryRobustly(at url: URL) throws {
+    static func createDirectoryRobustly(at url: URL, within boundaryRoot: URL? = nil) throws {
         let fm = FileManager.default
+        let standardizedURL = url.standardizedFileURL
+
+        let boundaryPrefix: String?
+        if let boundaryRoot {
+            try verifyContainment(of: standardizedURL, inside: boundaryRoot, allowEqual: true)
+            let rootPath = boundaryRoot.standardizedFileURL.path
+            boundaryPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        } else {
+            boundaryPrefix = nil
+        }
 
         // Hot path: the directory usually already exists (one stat instead of
         // one per ancestor component on every per-file call).
         var isDirectory: ObjCBool = false
-        if fm.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+        if fm.fileExists(atPath: standardizedURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
             return
         }
 
-        var pathComponents = url.pathComponents
+        var pathComponents = standardizedURL.pathComponents
 
         // Remove leading "/" if present
         if pathComponents.first == "/" {
@@ -259,6 +345,12 @@ enum ModelCache {
             var isDirectory: ObjCBool = false
             if fm.fileExists(atPath: currentPath, isDirectory: &isDirectory) {
                 if !isDirectory.boolValue {
+                    // Never delete blocking files outside the designated cache boundary.
+                    if let boundaryPrefix, !currentPath.hasPrefix(boundaryPrefix) {
+                        throw DownloadError.invalidArtifact(
+                            path: currentPath,
+                            reason: "blocking file outside cache boundary")
+                    }
                     // A file exists where a directory should be - remove it
                     logger.warning("Removing file blocking directory creation: \(currentPath)")
                     try fm.removeItem(at: componentURL)
@@ -267,7 +359,7 @@ enum ModelCache {
                 // If it's already a directory, continue
             } else {
                 // Path doesn't exist, create remaining path with intermediate directories
-                try fm.createDirectory(at: url, withIntermediateDirectories: true)
+                try fm.createDirectory(at: standardizedURL, withIntermediateDirectories: true)
                 return
             }
         }

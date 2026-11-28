@@ -66,6 +66,11 @@ enum HFTreeLister {
         include: (_ itemPath: String, _ isDirectory: Bool) -> Bool,
         fetch: Fetch
     ) async throws -> [RemoteFile] {
+        if !path.isEmpty {
+            guard ModelCache.isValidRelativePath(path) else {
+                throw DownloadError.invalidArtifact(path: path, reason: "unsafe repository path")
+            }
+        }
         var files: [RemoteFile] = []
         let apiPath = path.isEmpty ? "tree/\(revision)" : "tree/\(revision)/\(path)"
         var pageURL: URL? = try ModelRegistry.apiModels(repoRemotePath, apiPath)
@@ -95,6 +100,10 @@ enum HFTreeLister {
                     let itemType = item["type"] as? String
                 else { continue }
 
+                guard ModelCache.isValidRelativePath(itemPath) else {
+                    throw DownloadError.invalidArtifact(path: itemPath, reason: "unsafe repository path")
+                }
+
                 if itemType == "directory" {
                     guard include(itemPath, true) else { continue }
                     files += try await listTree(
@@ -120,7 +129,7 @@ enum HFTreeLister {
                 }
             }
 
-            pageURL = HFClient.nextPageURL(from: response)
+            pageURL = HFClient.nextPageURL(from: response, expectedOrigin: url)
         }
         return files
     }
