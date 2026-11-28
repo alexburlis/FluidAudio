@@ -7,6 +7,8 @@ let package = Package(
     platforms: [
         .macOS(.v14),
         .iOS(.v17),
+        .visionOS(.v2),
+        .tvOS(.v17),
     ],
     products: [
         .library(
@@ -25,25 +27,36 @@ let package = Package(
             dependencies: [
                 "FastClusterWrapper",
                 "MachTaskSelfWrapper",
-                "NemoTextProcessing",
+                // The prebuilt xcframework has no visionOS or tvOS slice.
+                .target(name: "NemoTextProcessing", condition: .when(platforms: [.macOS, .iOS, .macCatalyst])),
+                "LuxTtsG2pResources",
             ],
             path: "Sources/FluidAudio",
             exclude: ["ASR/Parakeet/Unified/benchmark.md"],
+            swiftSettings: [
+                // Package@swift-6.2.swift exposes these as opt-out traits (#990).
+                .define("TTS"),
+                .define("Diarizer"),
+            ]
+        ),
+        .target(
+            name: "LuxTtsG2pResources",
+            path: "Sources/LuxTtsG2pResources",
             resources: [
                 // Keep .process: .copy of a Resources-named directory breaks Apple code signing on iOS.
-                .process("TTS/LuxTts/G2p/Resources")
+                .process("Resources")
             ]
         ),
         // Byte-exact NeMo text normalization (FST engine, all 7 languages).
-        // Prebuilt xcframework from FluidInference/text-processing-rs v0.3.1
+        // Prebuilt xcframework from FluidInference/text-processing-rs v0.3.4
         // (macOS, iOS, iOS Simulator and Mac Catalyst slices).
         // Always linked on tools < 6.2; Package@swift-6.2.swift exposes it as
         // the opt-out `NemoTextProcessing` trait (#880, #888).
         .binaryTarget(
             name: "NemoTextProcessing",
             url:
-                "https://github.com/FluidInference/text-processing-rs/releases/download/v0.3.1/NemoTextProcessing.xcframework.zip",
-            checksum: "5fa8c10d4ec26c1bb2413125f351a7222a4c68a23b74476680fbada7e26fc6aa"
+                "https://github.com/FluidInference/text-processing-rs/releases/download/v0.3.4/NemoTextProcessing.xcframework.zip",
+            checksum: "fdfebc5ce0938624435aa217d5425394f0b946cc0dd47bd01b66917e671be851"
         ),
         .target(
             name: "FastClusterWrapper",

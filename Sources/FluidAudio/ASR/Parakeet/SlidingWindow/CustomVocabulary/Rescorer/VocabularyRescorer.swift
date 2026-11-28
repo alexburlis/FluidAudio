@@ -17,6 +17,18 @@ public struct VocabularyRescorer: Sendable {
     let vocabulary: CustomVocabularyContext
     let ctcTokenizer: CtcTokenizer?
     let debugMode: Bool
+    let normalizedTermForms: [TermFormKey: [NormalizedForm]]
+    let vocabularyNormalizedSet: Set<String>
+
+    struct TermFormKey: Hashable, Sendable {
+        let text: String
+        let aliases: [String]
+
+        init(_ term: CustomVocabularyTerm) {
+            text = term.text
+            aliases = term.aliases ?? []
+        }
+    }
 
     // BK-tree for efficient approximate string matching (experimental)
     // When enabled, uses BK-tree to find candidate vocabulary terms within edit distance
@@ -46,13 +58,13 @@ public struct VocabularyRescorer: Sendable {
         public let shortTermCbwTaperExponent: Float
 
         /// Minimum string similarity for a single-word spotter-anchored rescue
-        /// (#702, opt-in). `0.0` disables (default), preserving the
-        /// acoustic-only rescue; a positive value (e.g. 0.30) suppresses
-        /// near-zero-similarity over-fires at some recall cost.
+        /// (#702). Default `0.30` (#1151), which stops near-zero-similarity
+        /// over-fires at some recall cost; `0.0` disables the floor, restoring
+        /// the acoustic-only rescue.
         public let spotterRescueMinSimilarity: Float
 
         /// Minimum string similarity for a multi-word spotter-anchored rescue.
-        /// `0.0` disables (default). Recommended opt-in: 0.50.
+        /// Default `0.50` (#1151); `0.0` disables.
         public let spotterRescueMultiWordMinSimilarity: Float
 
         /// Whether the spotter-anchored acoustic rescue pass runs at all (#724).
@@ -62,8 +74,18 @@ public struct VocabularyRescorer: Sendable {
         /// distinctive-name vocabularies, but loses recovery of brand names TDT
         /// mangles past the string-similarity gate. Prefer this for short-vocab
         /// KWS. (Composes with `spotterRescueMinSimilarity`: this is the on/off
-        /// switch, that is the in-between similarity floor.)
+        /// switch, that is the in-between similarity floor.) The rescue only
+        /// runs for vocabularies of at most `largeVocabThreshold` (10) terms;
+        /// above that this switch has no effect.
         public let spotterRescueEnabled: Bool
+
+        /// Whether a span every word of which the decoder heard at
+        /// `ContextBiasingConstants.confidentWordMinConfidence` or more loses the
+        /// context-bias bonus against a term it isn't a close spelling of (#967).
+        /// `true` (default) is calibrated on TDT token confidences; the Unified
+        /// engines' `VocabularyBoostingSession.itnDefaultConfig` turns it off, since
+        /// their emission probabilities are a different scale and weren't measured.
+        public let confidentWordBiasGate: Bool
 
         public static let `default` = Config()
 
@@ -75,7 +97,8 @@ public struct VocabularyRescorer: Sendable {
             spotterRescueMinSimilarity: Float = ContextBiasingConstants.defaultSpotterRescueMinSimilarity,
             spotterRescueMultiWordMinSimilarity: Float = ContextBiasingConstants
                 .defaultSpotterRescueMultiWordMinSimilarity,
-            spotterRescueEnabled: Bool = ContextBiasingConstants.defaultSpotterRescueEnabled
+            spotterRescueEnabled: Bool = ContextBiasingConstants.defaultSpotterRescueEnabled,
+            confidentWordBiasGate: Bool = true
         ) {
             self.useAdaptiveThresholds = useAdaptiveThresholds
             self.referenceTokenCount = referenceTokenCount
@@ -84,6 +107,7 @@ public struct VocabularyRescorer: Sendable {
             self.spotterRescueMinSimilarity = spotterRescueMinSimilarity
             self.spotterRescueMultiWordMinSimilarity = spotterRescueMultiWordMinSimilarity
             self.spotterRescueEnabled = spotterRescueEnabled
+            self.confidentWordBiasGate = confidentWordBiasGate
         }
 
         // MARK: - Adaptive Threshold Functions
@@ -235,6 +259,9 @@ public struct VocabularyRescorer: Sendable {
         bkTreeMaxDistance: Int,
         acousticRescueBlankId: Int? = nil
     ) {
+        let formsByText = Self.prepareNormalizedForms(for: vocabulary)
+        self.normalizedTermForms = formsByText
+        self.vocabularyNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
         self.acousticRescueBlankId = spotter?.blankId ?? acousticRescueBlankId
         self.vocabulary = vocabulary
         self.config = config
@@ -252,7 +279,7 @@ public struct VocabularyRescorer: Sendable {
     // MARK: - Result Types
 
     /// Result of rescoring a word
-    public struct RescoringResult: Sendable {
+    public struct RescoringResult: Codable, Sendable {
         public let originalWord: String
         public let originalScore: Float
         public let replacementWord: String?
@@ -266,9 +293,12 @@ public struct VocabularyRescorer: Sendable {
         public let text: String
         public let replacements: [RescoringResult]
         public let wasModified: Bool
-        /// Vocabulary terms the CTC spotter detected in the audio (canonical
+        /// Vocabulary terms the CTC spotter detected in the audio with a
+        /// per-token score of at least
+        /// `VocabularyBoostingSession.Thresholds.detectionMinScore` (canonical
         /// text, in time order, deduplicated), whether or not any replacement
-        /// was applied. Populated by `VocabularyBoostingSession.rescore` (#899).
+        /// was applied. Populated by `VocabularyBoostingSession.rescore`
+        /// (#899, #967).
         public var detectedTerms: [String] = []
     }
 
@@ -298,7 +328,8 @@ public struct VocabularyRescorer: Sendable {
         /// The legacy comparison could not be completed because required evidence was unavailable.
         case unavailableEvidence
 
-        /// The candidate passed comparison but an overlapping candidate won final arbitration.
+        /// The candidate passed comparison but overlapped a selected candidate's word span,
+        /// or borrowed its acoustic evidence for the same term.
         case supersededByOverlap
     }
 
@@ -322,13 +353,15 @@ public struct VocabularyRescorer: Sendable {
         /// String similarity used to rank and gate the candidate.
         public let similarity: Float
 
-        /// Raw CTC score for the vocabulary term, before context biasing, when available.
+        /// Raw CTC score for the vocabulary term (with any preserved possessive), before context biasing,
+        /// when available.
         public let rawVocabularyCTCScore: Float?
 
         /// Raw CTC score for the original phrase, when available.
         public let rawOriginalCTCScore: Float?
 
         /// Context-biasing boost added to the vocabulary score, when available.
+        /// Positive bonuses are suppressed for weakly matched duplicates beside a recognized occurrence.
         public let effectiveBoost: Float?
 
         /// Half-open word-index range into ``CandidateEvidenceOutput/baseWords``.
@@ -445,6 +478,10 @@ public struct VocabularyRescorer: Sendable {
         public let startTime: Double
         public let endTime: Double
         let tokenRange: Range<Int>?
+        /// Lowest TDT token confidence over the word's letters and digits; nil when the timings carry none or
+        /// the word is punctuation alone. A punctuation token doesn't count: TDT is often unsure of a
+        /// sentence-final `.` or a `,` after a word it heard at full confidence (#1151).
+        var minConfidence: Float? = nil
     }
 
     /// Build word-level timings from token timings.
@@ -457,6 +494,7 @@ public struct VocabularyRescorer: Sendable {
         var wordTokenStart = 0
         var wordTokenEnd = 0
         var wordTokensAreContiguous = true
+        var wordMinConfidence = Float.infinity
 
         for (tokenIndex, timing) in tokenTimings.enumerated() {
             let token = timing.token
@@ -478,7 +516,8 @@ public struct VocabularyRescorer: Sendable {
                             word: trimmedWord,
                             startTime: wordStart,
                             endTime: wordEnd,
-                            tokenRange: wordTokensAreContiguous ? wordTokenStart..<wordTokenEnd : nil
+                            tokenRange: wordTokensAreContiguous ? wordTokenStart..<wordTokenEnd : nil,
+                            minConfidence: wordMinConfidence.isFinite ? wordMinConfidence : nil
                         ))
                 }
                 currentWord = ""
@@ -489,6 +528,7 @@ public struct VocabularyRescorer: Sendable {
                 wordStart = timing.startTime
                 wordTokenStart = tokenIndex
                 wordTokensAreContiguous = true
+                wordMinConfidence = .infinity
             } else {
                 if tokenIndex != wordTokenEnd {
                     wordTokensAreContiguous = false
@@ -497,6 +537,9 @@ public struct VocabularyRescorer: Sendable {
             }
             wordEnd = timing.endTime
             wordTokenEnd = tokenIndex + 1
+            if token.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) {
+                wordMinConfidence = min(wordMinConfidence, timing.confidence)
+            }
         }
 
         // Save final word
@@ -507,7 +550,8 @@ public struct VocabularyRescorer: Sendable {
                     word: trimmedWord,
                     startTime: wordStart,
                     endTime: wordEnd,
-                    tokenRange: wordTokensAreContiguous ? wordTokenStart..<wordTokenEnd : nil
+                    tokenRange: wordTokensAreContiguous ? wordTokenStart..<wordTokenEnd : nil,
+                    minConfidence: wordMinConfidence.isFinite ? wordMinConfidence : nil
                 ))
         }
 

@@ -1,3 +1,4 @@
+#if Diarizer
 import Foundation
 
 /// Preserves distinct AHC seeds when a proposed VBx merge lacks acoustic support.
@@ -142,3 +143,4 @@ struct OfflineSpeakerMergeSupport {
         return total
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if Diarizer
 import Accelerate
 @preconcurrency import CoreML
 import Foundation
@@ -399,3 +400,4 @@ struct OfflineSpeechComponentExtractor {
         return weights.contains(where: { $0 > 0 }) ? weights : nil
     }
 }
+#endif

@@ -12,23 +12,19 @@ import XCTest
 /// the mobius worktree; these tests pin representative behaviors.
 final class LuxTtsG2pTests: XCTestCase {
 
-    func testFixtureResourcesAreProcessedAtBundleRoot() {
-        // `resourceURL`, not `bundleURL`: a flat bundle puts resources at the
-        // bundle root, a macOS-structured one under `Contents/Resources`, and
-        // which of the two SwiftPM emits depends on the toolchain. What the
-        // test pins is that `.process` flattened the source `Resources/`
-        // directory rather than copying it in whole (a copied, reserved
-        // `Resources` directory breaks Apple code signing on iOS).
-        let resources = Bundle.module.resourceURL ?? Bundle.module.bundleURL
+    func testFixtureResourcesAreProcessedAtBundleRoot() throws {
+        // `resourceURL` is the bundle root for flat bundles and `Contents/Resources`
+        // for macOS-style bundles (Xcode 27 `swift test` builds the latter).
+        let root = try XCTUnwrap(Bundle.module.resourceURL)
         XCTAssertFalse(
             FileManager.default.fileExists(
-                atPath: resources.appendingPathComponent("Resources", isDirectory: true).path
+                atPath: root.appendingPathComponent("Resources", isDirectory: true).path
             ),
             "LuxTTS test resources must not create a reserved top-level Resources directory"
         )
         XCTAssertTrue(
             FileManager.default.fileExists(
-                atPath: resources.appendingPathComponent("luxtts_fixtures.json").path
+                atPath: root.appendingPathComponent("luxtts_fixtures.json").path
             )
         )
     }

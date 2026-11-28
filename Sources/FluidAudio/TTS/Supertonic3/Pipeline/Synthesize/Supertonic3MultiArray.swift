@@ -1,3 +1,4 @@
+#if TTS
 @preconcurrency import CoreML
 import Foundation
 
@@ -47,3 +48,4 @@ public enum Supertonic3MultiArray {
         arr.rowMajorFloats()
     }
 }
+#endif

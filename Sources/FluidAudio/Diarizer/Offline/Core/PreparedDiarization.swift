@@ -1,3 +1,4 @@
+#if Diarizer
 import Foundation
 
 /// Cacheable result of deterministic segmentation and embedding extraction.
@@ -26,9 +27,9 @@ public struct PreparedDiarization: Sendable {
 
     public var segmentationChunkCount: Int { segmentation.numChunks }
 }
-
 struct SpeechComponentTraining: Sendable {
     let indices: [Int]
     let cleanIntervals: [[Range<Int>]]
     let minimumSharedSamples: Int
 }
+#endif

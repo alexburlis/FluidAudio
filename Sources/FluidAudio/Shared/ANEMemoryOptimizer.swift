@@ -3,7 +3,7 @@ import CoreML
 import Foundation
 import Metal
 
-/// ANE-optimized memory management for speaker diarization pipeline
+/// ANE-optimized memory management shared by the diarization, ASR and VAD pipelines.
 public final class ANEMemoryOptimizer {
     // Use shared ANE constants
     public static let aneAlignment = ANEMemoryUtils.aneAlignment
@@ -25,10 +25,10 @@ public final class ANEMemoryOptimizer {
                 dataType: dataType,
                 zeroClear: true
             )
-        } catch ANEMemoryUtils.ANEMemoryError.allocationFailed {
-            throw DiarizerError.memoryAllocationFailed
+        } catch let error as ANEMemoryUtils.ANEMemoryError {
+            throw error
         } catch {
-            throw DiarizerError.memoryAllocationFailed
+            throw ANEMemoryUtils.ANEMemoryError.allocationFailed
         }
     }
 
@@ -83,7 +83,7 @@ public final class ANEMemoryOptimizer {
         do {
             return try ANEMemoryUtils.createZeroCopyView(from: sourceArray, offset: offset, shape: shape)
         } catch ANEMemoryUtils.ANEMemoryError.invalidShape {
-            throw DiarizerError.invalidArrayBounds
+            throw ANEMemoryUtils.ANEMemoryError.invalidArrayBounds
         }
     }
 

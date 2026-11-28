@@ -167,7 +167,8 @@ enum FileDownloader {
     }
 
     /// Ensure `file` from `repoRemotePath` exists at `destination`: skip when
-    /// present, create empties locally, otherwise download with retry +
+    /// present (in the managed cache, only at the published size), create
+    /// empties locally, otherwise download with retry +
     /// byte-range resume (via `<destination>.partial`), validate, and move
     /// atomically into place.
     ///
@@ -221,18 +222,25 @@ enum FileDownloader {
         onBytes: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> Outcome {
         if FileManager.default.fileExists(atPath: destination.path) {
-            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            let resolvedDestination = destination.resolvingSymlinksInPath()
+            let attributes = try FileManager.default.attributesOfItem(atPath: resolvedDestination.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular else {
                 throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: destination.path])
             }
-            if file.size == 0 { return .alreadyPresent }
-            do {
-                try validateDownloadedArtifact(
-                    at: destination, response: nil, path: file.path, expectedSize: file.size)
-                return .alreadyPresent
-            } catch {
-                logger.warning(
-                    "Cached artifact failed validation: \(error.localizedDescription). Downloading replacement.")
+            if file.size == 0 {
+                // Keep 0-byte sentinel check consistent; non-empty corrupt files are repaired below.
+                if (ModelCache.fileSize(at: destination) ?? -1) == 0 {
+                    return .alreadyPresent
+                }
+            } else {
+                do {
+                    try validateDownloadedArtifact(
+                        at: resolvedDestination, response: nil, path: file.path, expectedSize: file.size)
+                    return .alreadyPresent
+                } catch {
+                    logger.warning(
+                        "Cached artifact failed validation: \(error.localizedDescription). Downloading replacement.")
+                }
             }
         }
 
