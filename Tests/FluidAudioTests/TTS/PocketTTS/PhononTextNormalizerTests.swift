@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -151,3 +152,4 @@ private final class ToyTokenizer: PhononChunkTokenizer {
         return String(scalars)
     }
 }
+#endif

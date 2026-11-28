@@ -48,14 +48,17 @@ let package = Package(
             name: "Diarizer",
             description: "Speaker diarization (pyannote, Sortformer, LS-EEND, Nemotron 3)."
         ),
-        .default(enabledTraits: ["NemoTextProcessing", "TTS", "Diarizer"]),
+        // Paraspeech fork default: TTS is opt-in (excluded from Mac & iOS builds by default).
+        // Pass `--traits TTS,Diarizer,NemoTextProcessing` to include TTS; pass
+        // `--traits NemoTextProcessing` (or `[]`) to also exclude Diarizer + FastClusterWrapper.
+        .default(enabledTraits: ["NemoTextProcessing", "Diarizer"]),
     ],
     dependencies: [],
     targets: [
         .target(
             name: "FluidAudio",
             dependencies: [
-                "FastClusterWrapper",
+                .target(name: "FastClusterWrapper", condition: .when(traits: ["Diarizer"])),
                 "MachTaskSelfWrapper",
                 // The prebuilt xcframework has no visionOS or tvOS slice.
                 .target(

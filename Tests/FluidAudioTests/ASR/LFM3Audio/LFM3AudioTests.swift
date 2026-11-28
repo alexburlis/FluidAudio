@@ -220,6 +220,7 @@ final class LFM3AudioTests: XCTestCase {
         await XCTAssertThrowsErrorAsync { try await manager.finishLiveTranscription() }
     }
 
+    #if TTS
     func testSynthesizedSpeechTranscribesBack() async throws {
         guard #available(macOS 15, iOS 18, *) else { throw XCTSkip("LFM3-Audio needs macOS 15 / iOS 18") }
         let manager = try await loadManager(speech: true)
@@ -231,5 +232,6 @@ final class LFM3AudioTests: XCTestCase {
         let text = try await manager.transcribe(samples).text.lowercased()
         XCTAssertTrue(text.contains("brown fox") && text.contains("lazy dog"), text)
     }
+    #endif
 }
 #endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -154,3 +155,4 @@ final class MandarinBertTokenizerTests: XCTestCase {
         XCTAssertEqual(tok.sepId, 102)
     }
 }
+#endif

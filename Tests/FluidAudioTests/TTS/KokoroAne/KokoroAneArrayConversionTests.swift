@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -78,3 +79,4 @@ final class KokoroAneArrayConversionTests: XCTestCase {
             deallocator: { _ in })
     }
 }
+#endif

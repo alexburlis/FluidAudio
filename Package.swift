@@ -75,6 +75,10 @@ let package = Package(
             exclude: ["README.md"],
             resources: [
                 .process("Utils/english.json")
+            ],
+            swiftSettings: [
+                .define("TTS"),
+                .define("Diarizer"),
             ]
         ),
         .testTarget(
@@ -89,6 +93,10 @@ let package = Package(
                 // Real recordings (cleared for public release by the speaker) for the
                 // streaming final-window regression, issue #855.
                 .copy("ASR/Parakeet/SlidingWindow/Fixtures"),
+            ],
+            swiftSettings: [
+                .define("TTS"),
+                .define("Diarizer"),
             ]
         ),
     ],

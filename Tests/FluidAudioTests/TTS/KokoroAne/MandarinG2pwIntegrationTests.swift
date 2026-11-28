@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -189,3 +190,4 @@ final class MandarinG2pwIntegrationTests: XCTestCase {
             result.polyphoneTargets.map { $0.charPos }, [0, 1])
     }
 }
+#endif

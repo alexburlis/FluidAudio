@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -36,3 +37,4 @@ final class KokoroAneComputeUnitsTests: XCTestCase {
         XCTAssertEqual(units.tail, .cpuOnly)
     }
 }
+#endif

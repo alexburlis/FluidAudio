@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -62,3 +63,4 @@ final class KokoroAneJapaneseVariantTests: XCTestCase {
             KokoroAneConstants.japaneseG2PFiles, ["sys.dic", "unk.dic", "char.bin", "matrix.bin", "ja_words.txt"])
     }
 }
+#endif

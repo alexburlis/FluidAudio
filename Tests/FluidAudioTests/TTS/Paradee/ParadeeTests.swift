@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -142,3 +143,4 @@ final class ParadeeTests: XCTestCase {
         }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -60,3 +61,4 @@ final class InflectSymbolsTests: XCTestCase {
         XCTAssertEqual(InflectSymbols.encode(""), [0])
     }
 }
+#endif

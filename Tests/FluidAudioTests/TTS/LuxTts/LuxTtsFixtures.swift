@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -140,3 +141,4 @@ struct LuxTtsFixtures: Decodable {
         }
     }
 }
+#endif

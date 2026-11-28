@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -67,3 +68,4 @@ final class StyleTTS2MultiArrayTests: XCTestCase {
             try StyleTTS2MultiArray.makeFloat32(values, shape: [2, 3, 4]))
     }
 }
+#endif

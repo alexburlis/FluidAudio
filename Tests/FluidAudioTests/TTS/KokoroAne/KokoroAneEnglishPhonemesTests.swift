@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -39,3 +40,4 @@ final class KokoroAneEnglishPhonemesTests: XCTestCase {
         XCTAssertTrue(unknown.isEmpty, "not in the Mandarin vocab: \(unknown)")
     }
 }
+#endif

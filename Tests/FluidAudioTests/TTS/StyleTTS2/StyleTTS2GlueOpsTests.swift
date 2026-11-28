@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -161,3 +162,4 @@ final class StyleTTS2GlueOpsTests: XCTestCase {
         }
     }
 }
+#endif

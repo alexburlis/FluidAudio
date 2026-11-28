@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -169,3 +170,4 @@ final class ChatterboxTokenizerTests: XCTestCase {
         }
     }
 }
+#endif

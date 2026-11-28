@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -90,3 +91,4 @@ final class AudioPostProcessorTests: XCTestCase {
         AudioPostProcessor.removeRumble(&two)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import FluidAudio
 import Foundation
@@ -1865,3 +1866,4 @@ public struct TTS {
         )
     }
 }
+#endif

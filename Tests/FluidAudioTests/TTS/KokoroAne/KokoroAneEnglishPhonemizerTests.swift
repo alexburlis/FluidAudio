@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -652,3 +653,4 @@ final class KokoroAneEnglishPhonemizerTests: XCTestCase {
         XCTAssertTrue(result.contains("tˈO"), "G2P-only path keeps the old citation form")
     }
 }
+#endif

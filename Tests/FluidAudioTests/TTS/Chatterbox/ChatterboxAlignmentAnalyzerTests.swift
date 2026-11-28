@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -63,3 +64,4 @@ final class ChatterboxAlignmentAnalyzerTests: XCTestCase {
         XCTAssertEqual(logits[0], -32768)
     }
 }
+#endif

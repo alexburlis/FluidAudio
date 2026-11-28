@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -85,3 +86,4 @@ final class Supertonic3TextChunkerTests: XCTestCase {
         XCTAssertEqual(chunks[1], "Second paragraph.")
     }
 }
+#endif

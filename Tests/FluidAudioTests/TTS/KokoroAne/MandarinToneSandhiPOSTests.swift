@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -193,3 +194,4 @@ final class MandarinToneSandhiPOSTests: XCTestCase {
         XCTAssertEqual(syllables.count, 2)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -172,3 +173,4 @@ final class PocketTtsCacheBudgetTests: XCTestCase {
         return try SentencePieceTokenizer(modelData: Data(contentsOf: modelURL))
     }
 }
+#endif

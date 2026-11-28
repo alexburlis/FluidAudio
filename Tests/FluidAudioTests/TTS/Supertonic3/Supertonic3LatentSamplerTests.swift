@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -97,3 +98,4 @@ final class Supertonic3LatentSamplerTests: XCTestCase {
         XCTAssertEqual(mask, [])
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -250,3 +251,4 @@ final class KokoroAneSynthesizerTests: XCTestCase {
         XCTAssertGreaterThan(wav.count, 44)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -99,3 +100,4 @@ final class ChatterboxNanoTokenizerTests: XCTestCase {
             "You need to add some text for me to talk.")
     }
 }
+#endif

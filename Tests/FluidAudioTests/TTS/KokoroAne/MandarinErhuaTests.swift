@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -351,3 +352,4 @@ final class MandarinErhuaTests: XCTestCase {
         return MandarinPinyinDict(phrases: phrases, singles: singles)
     }
 }
+#endif

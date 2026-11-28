@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -42,3 +43,4 @@ final class StyleTTS2ChunkingTests: XCTestCase {
         XCTAssertEqual(chunks, ["həlo wɝld"])
     }
 }
+#endif

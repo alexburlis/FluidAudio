@@ -1,3 +1,4 @@
+#if TTS
 #if os(macOS)
 import FluidAudio
 import Foundation
@@ -231,4 +232,5 @@ public enum MinimaxCorpusCommand {
             """)
     }
 }
+#endif
 #endif

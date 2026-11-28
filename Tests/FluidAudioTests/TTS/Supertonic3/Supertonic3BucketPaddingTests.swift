@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -85,3 +86,4 @@ final class Supertonic3BucketPaddingTests: XCTestCase {
         XCTAssertFalse(files.contains { $0.hasPrefix("VectorEstimatorVariants/VectorEstimator_L") })
     }
 }
+#endif

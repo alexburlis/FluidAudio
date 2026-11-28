@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -83,3 +84,4 @@ final class ChatterboxNanoCapacityTests: XCTestCase {
         XCTAssertEqual(ModelNames.ChatterboxNano.vocoderFileExtended, "HiFT-T2000-fp16.mlmodelc")
     }
 }
+#endif

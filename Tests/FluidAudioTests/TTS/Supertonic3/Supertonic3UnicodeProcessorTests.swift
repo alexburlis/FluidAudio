@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -83,3 +84,4 @@ final class Supertonic3UnicodeProcessorTests: XCTestCase {
         XCTAssertEqual(m[0][0], [1, 1, 1, 1])
     }
 }
+#endif

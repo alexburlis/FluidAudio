@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -318,3 +319,4 @@ final class KokoroAneV3Tests: XCTestCase {
         }
     }
 }
+#endif

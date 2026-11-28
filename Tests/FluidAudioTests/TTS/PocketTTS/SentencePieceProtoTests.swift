@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -181,3 +182,4 @@ final class SentencePieceProtoTests: XCTestCase {
         )
     }
 }
+#endif

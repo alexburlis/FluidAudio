@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -45,3 +46,4 @@ final class RomanceNumberNormalizerTests: XCTestCase {
             "trois virgule cinq et cinquante pour cent")
     }
 }
+#endif

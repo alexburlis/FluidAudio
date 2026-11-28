@@ -48,6 +48,7 @@ struct FluidAudioCLI {
             await TranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "multi-stream":
             await MultiStreamCommand.run(arguments: Array(arguments.dropFirst(2)))
+        #if TTS
         case "tts":
             await TTS.run(arguments: Array(arguments.dropFirst(2)))
         case "tts-asr-verify":
@@ -58,6 +59,7 @@ struct FluidAudioCLI {
             await TtsBenchmarkCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "minimax-corpus":
             await MinimaxCorpusCommand.run(arguments: Array(arguments.dropFirst(2)))
+        #endif
         case "diarization-benchmark":
             await StreamDiarizationBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "process":
@@ -84,8 +86,10 @@ struct FluidAudioCLI {
             await LSEENDCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "lseend-benchmark":
             await LSEENDBenchmark.run(arguments: Array(arguments.dropFirst(2)))
+        #if TTS
         case "g2p-benchmark":
             await G2PBenchmark.run(arguments: Array(arguments.dropFirst(2)))
+        #endif
         case "nemotron-benchmark":
             await NemotronBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "nemotron-transcribe":

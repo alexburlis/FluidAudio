@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -115,3 +116,4 @@ final class MultilingualG2PTests: XCTestCase {
         XCTAssertEqual(Repo.kokoro.remotePath, "FluidInference/kokoro-82m-coreml")
     }
 }
+#endif

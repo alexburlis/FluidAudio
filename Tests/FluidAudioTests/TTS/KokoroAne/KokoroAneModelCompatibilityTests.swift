@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -42,3 +43,4 @@ final class KokoroAneModelCompatibilityTests: XCTestCase {
             KokoroAneModelCompatibility.milProgramHasFlexibleShapeInformation(Data()))
     }
 }
+#endif

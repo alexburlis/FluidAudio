@@ -1,3 +1,4 @@
+#if TTS
 import LuxTtsG2pResources
 import XCTest
 
@@ -38,3 +39,4 @@ final class LuxTtsG2pResourcesTests: XCTestCase {
         }
     }
 }
+#endif

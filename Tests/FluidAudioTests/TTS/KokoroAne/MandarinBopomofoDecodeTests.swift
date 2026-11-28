@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -96,3 +97,4 @@ final class MandarinBopomofoDecodeTests: XCTestCase {
         }
     }
 }
+#endif

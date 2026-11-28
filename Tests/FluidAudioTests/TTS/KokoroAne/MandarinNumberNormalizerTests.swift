@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -230,3 +231,4 @@ final class MandarinNumberNormalizerTests: XCTestCase {
         return MandarinPinyinDict(phrases: [:], singles: singles)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 @preconcurrency import CoreML
 import XCTest
 
@@ -112,3 +113,4 @@ final class TtsComputeUnitPresetTests: XCTestCase {
         }
     }
 }
+#endif

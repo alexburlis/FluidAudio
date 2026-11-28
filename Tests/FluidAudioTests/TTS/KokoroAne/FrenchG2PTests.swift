@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -168,3 +169,4 @@ private actor CallCounter {
     private(set) var words: [String] = []
     func record(_ word: String) { words.append(word) }
 }
+#endif

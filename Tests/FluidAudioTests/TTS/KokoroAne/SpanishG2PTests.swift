@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -79,3 +80,4 @@ final class SpanishG2PTests: XCTestCase {
         XCTAssertEqual(SpanishG2P.phonemize("casa 12"), "kˈasa")
     }
 }
+#endif

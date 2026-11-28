@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -102,3 +103,4 @@ final class PhonemeChunkerTests: XCTestCase {
         }
     }
 }
+#endif

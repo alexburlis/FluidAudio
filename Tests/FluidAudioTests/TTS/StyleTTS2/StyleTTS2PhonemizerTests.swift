@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -273,3 +274,4 @@ final class StyleTTS2PhonemizerTests: XCTestCase {
         }
     }
 }
+#endif

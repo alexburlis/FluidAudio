@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -78,3 +79,4 @@ final class StyleTTS2DiffusionScheduleTests: XCTestCase {
         XCTAssertEqual(variance, 1.0, accuracy: 0.15)
     }
 }
+#endif

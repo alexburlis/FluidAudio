@@ -7,7 +7,7 @@ final class TextNormalizerTests: XCTestCase {
 
     override func setUpWithError() throws {
         try XCTSkipUnless(
-            NemoTextNormalizer.isAvailable,
+            TextNormalizer.shared.isNativeAvailable,
             "NemoTextProcessing trait disabled; engine not linked")
     }
 
@@ -430,7 +430,7 @@ final class TextNormalizerTests: XCTestCase {
 final class TextNormalizerUnavailableTests: XCTestCase {
 
     override func setUpWithError() throws {
-        try XCTSkipIf(NemoTextNormalizer.isAvailable, "engine linked; passthrough path not reachable")
+        try XCTSkipIf(TextNormalizer.shared.isNativeAvailable, "engine linked; passthrough path not reachable")
     }
 
     func testReportsUnavailableAndPassesThrough() {

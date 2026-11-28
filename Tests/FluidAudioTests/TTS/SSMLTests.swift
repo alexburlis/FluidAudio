@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -629,3 +630,4 @@ final class SSMLTests: XCTestCase {
         XCTAssertEqual(result.text, "replaced")
     }
 }
+#endif

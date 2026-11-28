@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -327,3 +328,4 @@ final class MandarinCustomLexiconTests: XCTestCase {
         XCTAssertEqual(out, "ㄋㄧ2ㄏㄠ3")
     }
 }
+#endif

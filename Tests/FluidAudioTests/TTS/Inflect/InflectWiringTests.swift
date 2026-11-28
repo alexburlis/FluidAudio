@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -49,3 +50,4 @@ final class InflectWiringTests: XCTestCase {
         XCTAssertEqual(InflectConstants.interChannels(for: .nano), 128)
     }
 }
+#endif

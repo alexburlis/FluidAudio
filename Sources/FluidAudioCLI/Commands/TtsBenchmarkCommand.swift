@@ -1,3 +1,4 @@
+#if TTS
 #if os(macOS)
 import CoreML
 import FluidAudio
@@ -1642,4 +1643,5 @@ public enum TtsBenchmarkCommand {
         )
     }
 }
+#endif
 #endif

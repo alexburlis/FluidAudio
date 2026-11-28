@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -43,3 +44,4 @@ final class KokoroAneV3ArraysTests: XCTestCase {
         XCTAssertEqual(KokoroAneV3Arrays.readFloats(cropped), [1, 2, 4, 5])
     }
 }
+#endif

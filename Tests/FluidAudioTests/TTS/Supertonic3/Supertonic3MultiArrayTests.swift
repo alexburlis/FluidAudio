@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -86,3 +87,4 @@ final class Supertonic3MultiArrayTests: XCTestCase {
     }
     #endif
 }
+#endif

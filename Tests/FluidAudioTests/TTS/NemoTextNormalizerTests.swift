@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -126,3 +127,4 @@ final class NemoTextNormalizerUnavailableTests: XCTestCase {
         XCTAssertEqual(NemoTextNormalizer.normalize("2024年", language: .mandarin), "2024年")
     }
 }
+#endif

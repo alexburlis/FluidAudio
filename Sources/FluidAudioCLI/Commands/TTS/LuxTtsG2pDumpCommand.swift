@@ -1,3 +1,4 @@
+#if TTS
 #if os(macOS)
 import FluidAudio
 import Foundation
@@ -79,4 +80,5 @@ enum LuxTtsG2pDumpCommand {
         }
     }
 }
+#endif
 #endif

@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -68,3 +69,4 @@ final class StyleTTS2TextCleanerTests: XCTestCase {
         XCTAssertEqual(ids.count, 2)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -124,3 +125,4 @@ final class MandarinPolyphoneCatalogTests: XCTestCase {
         XCTAssertNil(cat.bopomofo(forLabel: cat.labels.count + 100))
     }
 }
+#endif

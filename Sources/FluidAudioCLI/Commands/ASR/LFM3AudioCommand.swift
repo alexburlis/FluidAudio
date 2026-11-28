@@ -13,7 +13,9 @@ enum LFM3AudioCommand {
         var coreAIModelDir: String?
         var language: String? = "English"
         var output: String?
+        #if TTS
         var voice: LFM3AudioVoice = .female
+        #endif
         var ttsLanguage = "American English"
         var seed: UInt64?
         var chunkMs = 160
@@ -39,7 +41,9 @@ enum LFM3AudioCommand {
             switch command {
             case "transcribe": try await transcribe(options)
             case "live": try await live(options)
+            #if TTS
             case "tts": try await speak(options)
+            #endif
             case "benchmark": try await benchmark(options)
             default: printUsage()
             }
@@ -111,6 +115,7 @@ enum LFM3AudioCommand {
                 Double(samples.count) / 16_000 / elapsed))
     }
 
+    #if TTS
     /// One phrase -> `--output` wav, or `--phrases <file>` (one per line) -> `<output dir>/phrase_%03d.wav`
     /// (score the directory with `tts-asr-verify --score-only`).
     @available(macOS 15, *)
@@ -163,6 +168,7 @@ enum LFM3AudioCommand {
                     sorted.isEmpty ? 0 : sorted[sorted.count / 2], cpu, cpu / max(audio, 1e-9)))
         }
     }
+    #endif
 
     /// User + system CPU seconds of this process (all threads).
     private static func processCPUSeconds() -> Double {
@@ -273,7 +279,9 @@ enum LFM3AudioCommand {
                 let value = next()
                 options.language = value == "auto" ? nil : value
                 if let value, value != "auto" { options.ttsLanguage = value }
+            #if TTS
             case "--voice": options.voice = LFM3AudioVoice(rawValue: next() ?? "") ?? .female
+            #endif
             case "--seed": options.seed = next().flatMap { UInt64($0) }
             case "--output", "--out", "-o": options.output = next()
             case "--chunk-ms": options.chunkMs = next().flatMap { Int($0) } ?? 160

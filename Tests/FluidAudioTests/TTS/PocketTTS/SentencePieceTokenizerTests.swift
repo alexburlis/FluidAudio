@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -206,3 +207,4 @@ final class SentencePieceTokenizerTests: XCTestCase {
         XCTAssertEqual(tokenizer.encode("hello world\n").count, clean + 1)
     }
 }
+#endif

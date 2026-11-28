@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -293,3 +294,4 @@ final class MandarinJiebaHmmTests: XCTestCase {
         return MandarinPinyinDict(phrases: [:], singles: singles)
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -356,3 +357,4 @@ final class MandarinG2PTests: XCTestCase {
         XCTAssertEqual(parsed[phrase], ["ni", "hao"])
     }
 }
+#endif

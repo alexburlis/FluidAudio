@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -136,3 +137,4 @@ final class Supertonic3TypesTests: XCTestCase {
             Supertonic3Constants.maxChunkLengthLatin)
     }
 }
+#endif

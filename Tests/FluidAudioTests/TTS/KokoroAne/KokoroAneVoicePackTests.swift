@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -161,3 +162,4 @@ final class KokoroAneVoicePackTests: XCTestCase {
         XCTAssertEqual(KokoroAneVariant.english.knownVoices.count, 54)
     }
 }
+#endif

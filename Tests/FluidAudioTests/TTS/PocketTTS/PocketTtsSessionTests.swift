@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -179,3 +180,4 @@ final class PocketTtsSessionTests: XCTestCase {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 }
+#endif

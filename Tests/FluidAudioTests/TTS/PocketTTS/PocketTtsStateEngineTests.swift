@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import Foundation
 import XCTest
@@ -194,3 +195,4 @@ final class PocketTtsStateEngineTests: XCTestCase {
         XCTAssertEqual(positionAfterGenerate, 5)
     }
 }
+#endif

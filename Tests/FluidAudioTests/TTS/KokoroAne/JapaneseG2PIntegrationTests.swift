@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -79,3 +80,4 @@ final class JapaneseG2PIntegrationTests: XCTestCase {
         XCTAssertEqual(fullWidthRange, "paɴ saɴ kaɾa ɡo ko")
     }
 }
+#endif

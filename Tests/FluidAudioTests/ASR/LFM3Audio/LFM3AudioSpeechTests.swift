@@ -1,3 +1,4 @@
+#if TTS
 #if arch(arm64)
 import XCTest
 
@@ -103,4 +104,5 @@ final class LFM3AudioSpeechTests: XCTestCase {
         XCTAssertNotEqual(second.noise, frame.noise)
     }
 }
+#endif
 #endif

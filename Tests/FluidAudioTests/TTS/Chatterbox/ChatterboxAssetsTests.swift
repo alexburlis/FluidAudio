@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -322,3 +323,4 @@ final class ChatterboxAssetsTests: XCTestCase {
         XCTAssertThrowsError(try ChatterboxTables.loadNano(tablesURL: url))
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -314,3 +315,4 @@ final class PocketTtsCutPlacementTests: XCTestCase {
         XCTAssertEqual(parts.joined(separator: " "), text)
     }
 }
+#endif

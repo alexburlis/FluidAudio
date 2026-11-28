@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -78,3 +79,4 @@ final class PocketTtsConstantsLoaderTests: XCTestCase {
         }
     }
 }
+#endif

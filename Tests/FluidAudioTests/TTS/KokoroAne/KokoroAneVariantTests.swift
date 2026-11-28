@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -121,3 +122,4 @@ final class KokoroAneVariantTests: XCTestCase {
     // G2P rules themselves are covered network-free by
     // `MandarinG2PTests`.
 }
+#endif

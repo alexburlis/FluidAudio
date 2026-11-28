@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -61,3 +62,4 @@ final class EnglishInitialismsTests: XCTestCase {
         XCTAssertFalse(EnglishInitialisms.letterNameOverrides.contains("us"))
     }
 }
+#endif

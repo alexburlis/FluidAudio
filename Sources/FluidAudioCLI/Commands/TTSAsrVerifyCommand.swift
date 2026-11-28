@@ -1,3 +1,4 @@
+#if TTS
 #if os(macOS)
 import AVFoundation
 import FluidAudio
@@ -421,4 +422,5 @@ public enum TTSAsrVerifyCommand {
         )
     }
 }
+#endif
 #endif

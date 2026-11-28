@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -95,3 +96,4 @@ final class NeuTtsTokenizerTests: XCTestCase {
         XCTAssertEqual(tokenizer.tokenId("<|speech_65535|>"), base + 65_535)
     }
 }
+#endif

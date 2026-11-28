@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -26,3 +27,4 @@ final class MandarinG2pwModelTests: XCTestCase {
         XCTAssertEqual(mask, [0, 0, 1])
     }
 }
+#endif

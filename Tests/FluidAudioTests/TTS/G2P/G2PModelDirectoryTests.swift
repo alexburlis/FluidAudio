@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -140,3 +141,4 @@ final class G2PModelDirectoryTests: XCTestCase {
         XCTAssertTrue(kokoro.englishG2P === manager.englishG2P, "backends on one root share one G2P model")
     }
 }
+#endif

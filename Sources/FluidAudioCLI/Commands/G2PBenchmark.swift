@@ -1,3 +1,4 @@
+#if TTS
 #if os(macOS)
 import FluidAudio
 import Foundation
@@ -376,4 +377,5 @@ private struct LanguageResult {
     let totalSeconds: Double
     let errors: Int
 }
+#endif
 #endif

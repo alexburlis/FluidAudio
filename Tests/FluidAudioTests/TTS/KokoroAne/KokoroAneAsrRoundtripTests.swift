@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -140,3 +141,4 @@ private enum WERCalculatorTestShim {
         return dp[m][n]
     }
 }
+#endif

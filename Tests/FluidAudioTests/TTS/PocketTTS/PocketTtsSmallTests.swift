@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import Foundation
 import XCTest
@@ -243,3 +244,4 @@ final class PocketTtsSmallTests: XCTestCase {
         }
     }
 }
+#endif

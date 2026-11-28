@@ -1,3 +1,4 @@
+#if TTS
 import CoreML
 import XCTest
 
@@ -81,3 +82,4 @@ final class PocketTtsComputeUnitsTests: XCTestCase {
         XCTAssertEqual(d, PocketTtsComputeUnits())
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -58,3 +59,4 @@ final class KokoroAneOsAdvisoryTests: XCTestCase {
         XCTAssertNil(KokoroAneManager.osAdvisory(for: version(27, 0), onMacOS: true))
     }
 }
+#endif

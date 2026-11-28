@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -215,3 +216,4 @@ final class EnglishTextNormalizerTests: XCTestCase {
         XCTAssertEqual(normalize(""), "")
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -13,3 +14,4 @@ final class KokoroAneMisakiOutputFormTests: XCTestCase {
         XCTAssertEqual(KokoroAneManager.misakiOutputForm("bˈʌʔn"), "bˈʌʔn")
     }
 }
+#endif

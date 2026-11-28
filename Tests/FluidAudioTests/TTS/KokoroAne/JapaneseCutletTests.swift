@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -123,3 +124,4 @@ final class JapaneseCutletTests: XCTestCase {
         XCTAssertNil(JapaneseCutlet.kanaTable["ん"], "moraic nasal is a rule, not a table entry")
     }
 }
+#endif

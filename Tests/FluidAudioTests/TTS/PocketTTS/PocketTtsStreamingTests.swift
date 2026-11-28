@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -506,3 +507,4 @@ final class PocketTtsStreamingTests: XCTestCase {
         XCTAssertEqual(frames, PocketTtsConstants.longTextExtraFrames)
     }
 }
+#endif

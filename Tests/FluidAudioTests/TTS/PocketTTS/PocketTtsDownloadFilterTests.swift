@@ -1,3 +1,4 @@
+#if TTS
 import XCTest
 
 @testable import FluidAudio
@@ -92,3 +93,4 @@ final class PocketTtsDownloadFilterTests: XCTestCase {
         XCTAssertTrue(skips("v2.1/english/.DS_Store"))
     }
 }
+#endif

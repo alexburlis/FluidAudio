@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -67,3 +68,4 @@ final class PocketTtsChunkingTests: XCTestCase {
             "a b c d")
     }
 }
+#endif

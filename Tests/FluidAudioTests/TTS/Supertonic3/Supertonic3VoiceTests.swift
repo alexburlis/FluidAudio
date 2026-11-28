@@ -1,3 +1,4 @@
+#if TTS
 import Foundation
 import XCTest
 
@@ -50,3 +51,4 @@ final class Supertonic3VoiceTests: XCTestCase {
         }
     }
 }
+#endif
