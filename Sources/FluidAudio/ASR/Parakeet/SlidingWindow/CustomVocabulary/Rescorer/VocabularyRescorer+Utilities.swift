@@ -19,12 +19,31 @@ extension VocabularyRescorer {
     /// True when a recognized span only looks like the term in spelling and is another word:
     /// it covers part of the term (``isPartialTermSpan(spanWords:termForms:)``), extends a
     /// one-word term into a longer word (``isExtendedTermWordSpan(spanWords:termForms:)``),
+    /// is an English contraction matched against a non-contraction term
+    /// (``isContractionWordSpan(spanWords:termForms:)``),
     /// or rhymes with it but starts with another sound (``isRhymingWordSpan(spanWords:termForms:)``).
     /// Replacing such a span changes what was said.
     static func isLookalikeSpan(spanWords: [String], termForms: [String]) -> Bool {
         isPartialTermSpan(spanWords: spanWords, termForms: termForms)
             || isExtendedTermWordSpan(spanWords: spanWords, termForms: termForms)
+            || isContractionWordSpan(spanWords: spanWords, termForms: termForms)
             || isRhymingWordSpan(spanWords: spanWords, termForms: termForms)
+    }
+
+    /// True when a single-word recognized span is a standard non-possessive English contraction
+    /// ("we'll", "he'll", "they're", "you've", "i'm", "don't") matched against a term whose
+    /// canonical and alias forms carry no apostrophe ("Will", "Hill", "Dante").
+    ///
+    /// Possessives ("Mark's") and terms that legitimately contain apostrophes ("O'Brien")
+    /// remain candidates.
+    static func isContractionWordSpan(spanWords: [String], termForms: [String]) -> Bool {
+        guard spanWords.count == 1, let rawWord = spanWords.first else { return false }
+        let word = rawWord.lowercased()
+        guard word.contains("'"), !termForms.contains(where: { $0.contains("'") }) else { return false }
+        let contractionSuffixes = ["'ll", "'re", "'ve", "'m", "n't", "'d"]
+        return contractionSuffixes.contains { suffix in
+            word.count > suffix.count && word.hasSuffix(suffix)
+        }
     }
 
     /// True when a recognized span contains an ordinary word that strictly extends a one-word

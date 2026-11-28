@@ -85,4 +85,15 @@ final class VocabularyLookalikeSpanTests: XCTestCase {
         XCTAssertFalse(isLookalike("annal star", ["alastair"]))
         XCTAssertFalse(isLookalike("dirk mengfeld", ["dirk meinfeld"]))
     }
+
+    func testEnglishContractionIsLookalikeForNonContractionTerm() {
+        XCTAssertTrue(isLookalike("we'll", ["will"]))
+        XCTAssertTrue(isLookalike("he'll", ["hill"]))
+        XCTAssertTrue(isLookalike("don't", ["dante"]))
+        XCTAssertTrue(isLookalike("they're", ["there"]))
+        // Possessives and terms carrying an apostrophe stay candidates.
+        XCTAssertFalse(isLookalike("will's", ["will"]))
+        XCTAssertFalse(isLookalike("o'brien", ["o'brien"]))
+        XCTAssertFalse(isLookalike("we'll", ["we'll"]))
+    }
 }
