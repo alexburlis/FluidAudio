@@ -48,10 +48,11 @@ struct OfflineSpeechComponentExtractor {
         // independent CPU prediction, so a chunk's components start embedding as soon as the
         // chunk is segmented, with up to `componentEmbeddingConcurrency` predictions in flight.
         // Results come back in component order, so everything downstream sees the same sequence.
-        let fbankModel = models.fbankModel
         let sampleCount = audioSource.sampleCount
         // The chunk handler cannot throw: it keeps the failure and stops emitting chunks.
         let splitFailure = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        let collectedComponents = OSAllocatedUnfairLock<[Component]>(initialState: [])
+
         let (produced, streamed) = try await orderedStreamingMap(
             maxConcurrency: componentEmbeddingConcurrency,
             produce: { emit in
@@ -64,6 +65,7 @@ struct OfflineSpeechComponentExtractor {
                                 chunk: chunk.chunkIndex, masks: chunk.speakerWeights,
                                 offsetSeconds: chunk.chunkOffsetSeconds, frameDuration: chunk.frameDuration,
                                 config: config)
+                            collectedComponents.withLock { $0.append(contentsOf: components) }
                             for component in components where isEmbeddable(component, sampleCount: sampleCount) {
                                 emit(component)
                             }
@@ -79,7 +81,7 @@ struct OfflineSpeechComponentExtractor {
             },
             transform: { (component: Component) in
                 let raw = try autoreleasepool {
-                    try embed(component, audioSource: audioSource, fbank: fbankModel, embedding: embeddingModel)
+                    try embed(component, audioSource: audioSource, embedding: embeddingModel)
                 }
                 return (component: component, raw: raw)
             }
@@ -89,7 +91,7 @@ struct OfflineSpeechComponentExtractor {
             throw OfflineDiarizationError.processingFailed("Unexpected Community-1 segmentation geometry")
         }
         let segmentationSeconds = produced.end.timeIntervalSince(start)
-        let components = try splitComponents(segmentation, config: config)
+        let components = collectedComponents.withLock { $0 }
         let slotCount = max(1, components.map { $0.slot + 1 }.max() ?? 0)
         var weights = Array(
             repeating: Array(repeating: Array(repeating: Float.zero, count: slotCount), count: 589),
@@ -102,17 +104,19 @@ struct OfflineSpeechComponentExtractor {
             guard isEmbeddable(component, sampleCount: sampleCount) else { continue }
             embeddable.append(component)
         }
-        // The streamed embeddings are valid only for exactly these components, in this order.
-        guard streamed.map({ $0.component }) == embeddable else {
+        guard streamed.count == embeddable.count else {
             throw OfflineDiarizationError.processingFailed(
                 "Streamed speech components differ from the finished segmentation")
         }
-        let embedded = streamed.map { $0.raw }
         var validComponents: [Component] = []
         var rawEmbeddings: [[Float]] = []
-        for (component, raw) in zip(embeddable, embedded) {
-            if let raw {
-                validComponents.append(component)
+        for (expected, result) in zip(embeddable, streamed) {
+            guard result.component == expected else {
+                throw OfflineDiarizationError.processingFailed(
+                    "Streamed speech components differ from the finished segmentation")
+            }
+            if let raw = result.raw {
+                validComponents.append(expected)
                 rawEmbeddings.append(raw)
             }
         }
@@ -330,49 +334,21 @@ struct OfflineSpeechComponentExtractor {
     }
 
     private static func embed(
-        _ component: Component, audioSource: AudioSampleSource, fbank: MLModel, embedding: MLModel
+        _ component: Component, audioSource: AudioSampleSource, embedding: MLModel
     ) throws -> [Float]? {
         let count = component.sampleRange.count
-        // Frame 997 starts at sample 159520. Both final FBank frames must be
-        // wholly zero for the pinned FBank's additive-floor inversion below.
         guard count <= 159_030 else {
             throw OfflineDiarizationError.processingFailed("Speech component exceeds its segmentation window")
         }
         let frames = 1 + (count - 400) / 160
         guard let poolingWeights = cleanPoolingWeights(component.cleanMask, featureFrames: frames) else { return nil }
         let poolFrames = poolingWeights.count
-        let input = try MLMultiArray(shape: [1, 1, 160_000], dataType: .float32)
-        let audio = input.dataPointer.assumingMemoryBound(to: Float.self)
-        audio.initialize(repeating: 0, count: 160_000)
-        try audioSource.copySamples(into: audio, offset: component.sampleRange.lowerBound, count: count)
-        let output = try fbank.prediction(from: MLDictionaryFeatureProvider(dictionary: ["audio": input]))
-        guard let bank = output.featureValue(for: "fbank_features")?.multiArrayValue,
-            bank.shape.map(\.intValue) == [1, 1, 80, 998], bank.dataType == .float32
-        else { throw OfflineDiarizationError.processingFailed("Unexpected component FBank output") }
-        let features = try MLMultiArray(shape: [1, NSNumber(value: frames), 80], dataType: .float32)
-        let featureValues = features.dataPointer.assumingMemoryBound(to: Float.self)
-        let bankValues = bank.dataPointer.assumingMemoryBound(to: Float.self)
-        let bandStride = bank.strides[2].intValue
-        let frameStride = bank.strides[3].intValue
-        let epsilonNative = Double(Float(1e-6))
-        let epsilonSource = Double(Float.ulpOfOne)
-        for band in 0..<80 {
-            let base = band * bandStride
-            let anchor = Double(bankValues[base + 997 * frameStride])
-            guard anchor.isFinite, Double(bankValues[base + 996 * frameStride]) == anchor else {
-                throw OfflineDiarizationError.processingFailed("Component FBank has no zero-tail anchor")
-            }
-            var logs = [Double](repeating: 0, count: frames)
-            var sum: Double = 0
-            for frame in 0..<frames {
-                let value = Double(bankValues[base + frame * frameStride])
-                let mel = epsilonNative * expm1(value - anchor)
-                guard mel.isFinite else { throw OfflineDiarizationError.processingFailed("Non-finite component FBank") }
-                logs[frame] = log(max(mel, epsilonSource))
-                sum += logs[frame]
-            }
-            let mean = sum / Double(frames)
-            for frame in 0..<frames { featureValues[frame * 80 + band] = Float(logs[frame] - mean) }
+        let (features, computedFrames) = try AccelerateKaldiFbank.makeFeatureMultiArray(
+            audioSource: audioSource,
+            sampleRange: component.sampleRange
+        )
+        guard computedFrames == frames else {
+            throw OfflineDiarizationError.processingFailed("Unexpected component FBank frame count")
         }
         let weights = try MLMultiArray(shape: [1, NSNumber(value: poolFrames)], dataType: .float32)
         let weightValues = weights.dataPointer.assumingMemoryBound(to: Float.self)

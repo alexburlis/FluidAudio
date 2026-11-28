@@ -165,6 +165,16 @@ struct OfflineReconstruction {
                 averages[cluster] = 0
             }
 
+            if config.useSpeechComponentEmbeddings, expectedCountWeights[frame] > 0 {
+                // In speech-component mode every active vote is 1.0, so sums/counts collapses
+                // to 1.0 even for a single minority window. Normalize by covering window count
+                // so qualityScore preserves true per-frame speaker vote support in [0, 1].
+                let windowWeight = expectedCountWeights[frame]
+                for cluster in 0..<clusterCount {
+                    averages[cluster] = min(1.0, max(0.0, sums[cluster] / windowWeight))
+                }
+            }
+
             activationAverages[frame] = averages
         }
 
@@ -194,7 +204,10 @@ struct OfflineReconstruction {
         for frame in 0..<totalFrames {
             let required = speakerCountPerFrame[frame]
             guard required > 0 else { continue }
-            let ranked = activationSums[frame].enumerated().sorted { $0.element > $1.element }
+            let ranked = activationSums[frame].enumerated().sorted {
+                if $0.element != $1.element { return $0.element > $1.element }
+                return $0.offset < $1.offset
+            }
             // Take as many clusters as the frame has speakers, as pyannote does, even when a
             // second one has no votes (its local speaker had too little clean speech for an
             // embedding). In a real overlap a guess never scores worse than leaving the

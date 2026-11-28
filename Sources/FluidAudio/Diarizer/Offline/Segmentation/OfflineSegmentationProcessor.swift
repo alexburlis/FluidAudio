@@ -53,6 +53,15 @@ struct OfflineSegmentationProcessor {
             throw OfflineDiarizationError.noSpeechDetected
         }
 
+        if config.useSpeechComponentEmbeddings {
+            return try await processSpeechComponentsFast(
+                audioSource: audioSource,
+                segmentationModel: segmentationModel,
+                config: config,
+                chunkHandler: chunkHandler
+            )
+        }
+
         let chunkSize = config.samplesPerWindow
         let stepSize = config.samplesPerStep
 
@@ -536,6 +545,245 @@ struct OfflineSegmentationProcessor {
             logProbs: logProbChunks,
             speakerWeights: weightChunks,
             numChunks: logProbChunks.count,
+            numFrames: numFrames,
+            numSpeakers: speakerCount,
+            chunkOffsets: chunkOffsets,
+            frameDuration: frameDuration
+        )
+    }
+
+    /// Fast concurrent segmentation path for `useSpeechComponentEmbeddings`:
+    /// - Skips unused `logProbs` softmax/vvexpf and histogram allocations (computes exact argmax powerset masks only).
+    /// - Dispatches smaller batches concurrently across CPU cores while preserving exact deterministic chunk order.
+    private func processSpeechComponentsFast(
+        audioSource: AudioSampleSource,
+        segmentationModel: MLModel,
+        config: OfflineDiarizerConfig,
+        chunkHandler: SegmentationChunkHandler?
+    ) async throws -> SegmentationOutput {
+        let totalSamples = audioSource.sampleCount
+        let chunkSize = config.samplesPerWindow
+        let stepSize = config.samplesPerStep
+        let offsetLimit = max(1, totalSamples - chunkSize + stepSize)
+        let allOffsets = Array(stride(from: 0, to: offsetLimit, by: stepSize))
+        guard !allOffsets.isEmpty else {
+            throw OfflineDiarizationError.processingFailed("Segmentation produced no analysis windows")
+        }
+
+        // Warm up once before launching parallel batches so CoreML plan compilation happens once.
+        do {
+            let warmupArray = try MLMultiArray(shape: [1, 1, NSNumber(value: chunkSize)], dataType: .float32)
+            vDSP_vclr(warmupArray.dataPointer.assumingMemoryBound(to: Float.self), 1, vDSP_Length(chunkSize))
+            let provider = ZeroCopyDiarizerFeatureProvider(features: ["audio": MLFeatureValue(multiArray: warmupArray)])
+            _ = try await segmentationModel.prediction(from: provider, options: MLPredictionOptions())
+        } catch {
+            logger.debug("Segmentation warmup skipped due to error: \(error.localizedDescription)")
+        }
+
+        let batchCapacity = max(1, min(8, config.segmentation.batchSize))
+        var batches: [(batchIndex: Int, startChunkIndex: Int, offsets: [Int])] = []
+        batches.reserveCapacity((allOffsets.count + batchCapacity - 1) / batchCapacity)
+        var cursor = 0
+        while cursor < allOffsets.count {
+            let end = min(allOffsets.count, cursor + batchCapacity)
+            batches.append((batches.count, cursor, Array(allOffsets[cursor..<end])))
+            cursor = end
+        }
+
+        let maxConcurrency = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let speakerCount = 3
+        let frameDuration = 270.0 / 16_000.0
+        let sampleRate = Double(config.sampleRate)
+        let powersetTable = self.powerset
+
+        struct DecodedBatch: Sendable {
+            let batchIndex: Int
+            let startChunkIndex: Int
+            let numFrames: Int
+            let offsetsSeconds: [Double]
+            let weights: [[[[Float]].Element]]
+            let predictionMs: Double
+        }
+
+        func runBatch(
+            batchIndex: Int,
+            startChunkIndex: Int,
+            offsets: [Int]
+        ) async throws -> DecodedBatch {
+            try Task.checkCancellation()
+            let batchCount = offsets.count
+            let audioArray = try MLMultiArray(
+                shape: [NSNumber(value: batchCount), 1, NSNumber(value: chunkSize)],
+                dataType: .float32
+            )
+            let ptr = audioArray.dataPointer.assumingMemoryBound(to: Float.self)
+            for (localIndex, offset) in offsets.enumerated() {
+                let dst = ptr.advanced(by: localIndex * chunkSize)
+                let available = max(0, min(chunkSize, totalSamples - offset))
+                if available > 0 {
+                    try audioSource.copySamples(into: dst, offset: offset, count: available)
+                }
+                if available < chunkSize {
+                    vDSP_vclr(dst.advanced(by: available), 1, vDSP_Length(chunkSize - available))
+                }
+            }
+
+            let provider = ZeroCopyDiarizerFeatureProvider(features: ["audio": MLFeatureValue(multiArray: audioArray)])
+            let options = MLPredictionOptions()
+            if #available(macOS 14.0, iOS 17.0, *) {
+                audioArray.prefetchToNeuralEngine()
+            }
+
+            let clock = ContinuousClock()
+            let predStart = clock.now
+            let output = try await segmentationModel.prediction(from: provider, options: options)
+            let predMs = Self.milliseconds(from: predStart.duration(to: clock.now))
+
+            let logitsArray: MLMultiArray
+            if let segments = output.featureValue(for: "segments")?.multiArrayValue {
+                logitsArray = segments
+            } else if let logProbs = output.featureValue(for: "log_probs")?.multiArrayValue {
+                logitsArray = logProbs
+            } else if let fallback = output.featureNames.compactMap({ output.featureValue(for: $0)?.multiArrayValue })
+                .first
+            {
+                logitsArray = fallback
+            } else {
+                throw OfflineDiarizationError.processingFailed("Segmentation model missing expected multiarray output.")
+            }
+
+            let logitsShape = logitsArray.shape.map { $0.intValue }
+            let (batchSize, frames, classes): (Int, Int, Int)
+            switch logitsShape.count {
+            case 3:
+                batchSize = logitsShape[0]
+                frames = logitsShape[1]
+                classes = logitsShape[2]
+            case 2:
+                batchSize = 1
+                frames = logitsShape[0]
+                classes = logitsShape[1]
+            default:
+                throw OfflineDiarizationError.processingFailed("Unexpected segmentation output shape \(logitsShape)")
+            }
+
+            let logitsPointer = logitsArray.dataPointer.assumingMemoryBound(to: Float.self)
+            let emittedCount = min(batchCount, batchSize)
+            var batchWeights: [[[Float]]] = []
+            batchWeights.reserveCapacity(emittedCount)
+            var batchOffsetSeconds: [Double] = []
+            batchOffsetSeconds.reserveCapacity(emittedCount)
+
+            let zeroRow: [Float] = [0, 0, 0]
+            let powersetMasks: [[Float]] = powersetTable.map { speakers in
+                var mask = zeroRow
+                for spk in speakers where spk < speakerCount {
+                    mask[spk] = 1.0
+                }
+                return mask
+            }
+
+            for localIndex in 0..<emittedCount {
+                batchOffsetSeconds.append(Double(offsets[localIndex]) / sampleRate)
+                var chunkWeights = [[Float]]()
+                chunkWeights.reserveCapacity(frames)
+                let baseIndex = localIndex * frames * classes
+                for frameIndex in 0..<frames {
+                    let rowPtr = logitsPointer.advanced(by: baseIndex + frameIndex * classes)
+                    var bestClass = 0
+                    var bestVal = rowPtr[0]
+                    for cls in 1..<classes {
+                        let val = rowPtr[cls]
+                        if val > bestVal {
+                            bestVal = val
+                            bestClass = cls
+                        }
+                    }
+                    let winningClass = min(bestClass, powersetMasks.count - 1)
+                    chunkWeights.append(powersetMasks[winningClass])
+                }
+                batchWeights.append(chunkWeights)
+            }
+
+            return DecodedBatch(
+                batchIndex: batchIndex,
+                startChunkIndex: startChunkIndex,
+                numFrames: frames,
+                offsetsSeconds: batchOffsetSeconds,
+                weights: batchWeights,
+                predictionMs: predMs
+            )
+        }
+
+        var weightChunks: [[[Float]]] = []
+        weightChunks.reserveCapacity(allOffsets.count)
+        var chunkOffsets: [Double] = []
+        chunkOffsets.reserveCapacity(allOffsets.count)
+        var numFrames = 0
+        var chunkEmissionEnabled = chunkHandler != nil
+        var totalPredictionMs = 0.0
+
+        try await withThrowingTaskGroup(of: DecodedBatch.self) { group in
+            var nextToSubmit = 0
+            var nextToEmit = 0
+            var ready: [Int: DecodedBatch] = [:]
+
+            let initialCount = min(maxConcurrency, batches.count)
+            while nextToSubmit < initialCount {
+                let b = batches[nextToSubmit]
+                nextToSubmit += 1
+                group.addTask {
+                    try await runBatch(batchIndex: b.batchIndex, startChunkIndex: b.startChunkIndex, offsets: b.offsets)
+                }
+            }
+
+            while let finished = try await group.next() {
+                ready[finished.batchIndex] = finished
+                if nextToSubmit < batches.count {
+                    let b = batches[nextToSubmit]
+                    nextToSubmit += 1
+                    group.addTask {
+                        try await runBatch(
+                            batchIndex: b.batchIndex, startChunkIndex: b.startChunkIndex, offsets: b.offsets)
+                    }
+                }
+                while let batch = ready.removeValue(forKey: nextToEmit) {
+                    numFrames = batch.numFrames
+                    totalPredictionMs += batch.predictionMs
+                    for localIdx in 0..<batch.weights.count {
+                        let offsetSec = batch.offsetsSeconds[localIdx]
+                        let weights = batch.weights[localIdx]
+                        chunkOffsets.append(offsetSec)
+                        weightChunks.append(weights)
+                        if chunkEmissionEnabled, let chunkHandler {
+                            let chunk = SegmentationChunk(
+                                chunkIndex: batch.startChunkIndex + localIdx,
+                                chunkOffsetSeconds: offsetSec,
+                                frameDuration: frameDuration,
+                                logProbs: [],
+                                speakerWeights: weights
+                            )
+                            if chunkHandler(chunk) == .stop {
+                                chunkEmissionEnabled = false
+                            }
+                        }
+                    }
+                    nextToEmit += 1
+                }
+            }
+        }
+
+        let perWindow = totalPredictionMs / Double(max(1, weightChunks.count))
+        let message =
+            "Segmentation timings (fast-parallel x\(maxConcurrency), b\(batchCapacity)): windows=\(weightChunks.count) "
+            + "predictionSum=\(String(format: "%.2f", totalPredictionMs))ms (perWindow=\(String(format: "%.4f", perWindow))ms)"
+        logger.debug(message)
+        Self.emitProfileLog(message)
+
+        return SegmentationOutput(
+            logProbs: [],
+            speakerWeights: weightChunks,
+            numChunks: weightChunks.count,
             numFrames: numFrames,
             numSpeakers: speakerCount,
             chunkOffsets: chunkOffsets,
