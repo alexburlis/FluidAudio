@@ -394,20 +394,22 @@ extension VocabularyRescorer {
                         adjustedThreshold = threshold
                     }
 
-                    if forms.contains(where: {
+                    var resemblesTerm = forms.contains(where: {
                         Self.stringSimilarity(normalizedPhrase, $0) >= adjustedThreshold
-                    }) {
-                        return true
-                    }
-
-                    if spanLength > 1 {
+                    })
+                    if !resemblesTerm, spanLength > 1 {
                         let concatenated = Self.normalizeForSimilarity(spanWords.joined())
-                        if forms.contains(where: {
+                        resemblesTerm = forms.contains(where: {
                             Self.stringSimilarity(concatenated, $0.replacingOccurrences(of: " ", with: ""))
                                 >= adjustedThreshold
-                        }) {
-                            return true
-                        }
+                        })
+                    }
+                    // An ordinary word that only looks like the term can never be replaced, so it
+                    // must not trigger the extra CTC pass either. Checked after the cheap gate.
+                    if resemblesTerm,
+                        !Self.isLookalikeSpan(spanWords: spanWords.map(Self.normalizeForSimilarity), termForms: forms)
+                    {
+                        return true
                     }
                 }
             }
@@ -745,6 +747,13 @@ extension VocabularyRescorer {
                 // Check if similarity meets threshold after all adjustments
                 guard similarity >= minSimilarityForSpan else { continue }
 
+                if Self.isLookalikeSpan(
+                    spanWords: spanIndices.map { normalizedWords[$0] }, termForms: Self.preflightForms(for: term))
+                {
+                    debugLog("    [LOOKALIKE] '\(normalizedPhrase)' only looks like '\(vocabTerm)', skipping")
+                    continue
+                }
+
                 // Get temporal window for the span
                 let spanStartTime = wordTimings[wordIdx].startTime
                 let spanEndTime = wordTimings[wordIdx + spanLength - 1].endTime
@@ -926,6 +935,14 @@ extension VocabularyRescorer {
                         )
                         if bestSimilarity < minSimilarityForSpan { continue }
 
+                        if Self.isLookalikeSpan(
+                            spanWords: spanWords.map(Self.normalizeForSimilarity),
+                            termForms: Self.preflightForms(for: term))
+                        {
+                            debugLog("  [MULTI] Skipping '\(vocabTerm)': '\(tdtPhrase)' only looks like the term")
+                            continue
+                        }
+
                         // Get temporal window for the entire span
                         guard let firstIdx = spanIndices.first, let lastIdx = spanIndices.last else { continue }
                         let spanStartTime = wordTimings[firstIdx].startTime
@@ -1105,6 +1122,14 @@ extension VocabularyRescorer {
                         matchedSpanLength == 1
                         ? tdtWord
                         : spanIndices.map { wordTimings[$0].word }.joined(separator: " ")
+
+                    if Self.isLookalikeSpan(
+                        spanWords: matchedSpanLength >= 2 ? spanWords : [normalizedWord],
+                        termForms: Self.preflightForms(for: term))
+                    {
+                        debugLog("    [LOOKALIKE] '\(originalPhrase)' only looks like '\(vocabTerm)', skipping")
+                        continue
+                    }
 
                     // Get temporal window for the span
                     let spanStartTime = wordTimings[wordIdx].startTime
@@ -1336,6 +1361,13 @@ extension VocabularyRescorer {
                     "  [SPOTTER-RESCUE] Skipping '\(vocabTerm)' over '\(originalPhrase)': "
                         + "similarity \(String(format: "%.2f", bestSimilarity)) < floor "
                         + "\(String(format: "%.2f", spotterSimFloor)) (span=\(span.count))")
+                continue
+            }
+            if Self.isLookalikeSpan(
+                spanWords: spanWords.map(Self.normalizeForSimilarity), termForms: Self.preflightForms(for: term))
+            {
+                debugLog(
+                    "  [SPOTTER-RESCUE] Skipping '\(vocabTerm)' over '\(originalPhrase)': it only looks like the term")
                 continue
             }
 
