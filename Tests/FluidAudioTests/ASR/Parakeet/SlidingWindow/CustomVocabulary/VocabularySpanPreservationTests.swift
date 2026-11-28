@@ -150,15 +150,21 @@ final class VocabularySpanPreservationTests: XCTestCase {
     }
 
     /// "…than his matter.": the transcript's period is not speech, and scored with it `matter.` lost to a listed
-    /// `Matterport` (#1151). The original phrase is also scored as spoken.
+    /// `Matterport` (#1151). On this fork, `Matterport` is also rejected earlier by the partial-term guard
+    /// (`matter` is a prefix of `Matterport`), so we additionally verify a non-prefix near-match (`Matarport`)
+    /// is weighed without its trailing period and rejected in CTC comparison.
     func testASentenceFinalWordIsScoredWithoutItsPeriod() async throws {
-        let (output, evidence, transcript) = try await rescore("quilter-possessive", listing: "Matterport")
+        let (output, _, transcript) = try await rescore("quilter-possessive", listing: "Matterport")
         XCTAssertEqual(output.text, transcript)
         XCTAssertFalse(output.wasModified)
+
+        let (nearOutput, nearEvidence, _) = try await rescore("quilter-possessive", listing: "Matarport")
+        XCTAssertEqual(nearOutput.text, transcript)
+        XCTAssertFalse(nearOutput.wasModified)
         // Weighed and rejected, not skipped before the comparison.
         XCTAssertTrue(
-            evidence.candidates.contains {
-                $0.basePhrase == "matter." && $0.canonicalTerm == "Matterport" && !$0.comparisonPassed
+            nearEvidence.candidates.contains {
+                $0.basePhrase == "matter." && $0.canonicalTerm == "Matarport" && !$0.comparisonPassed
             })
     }
 
