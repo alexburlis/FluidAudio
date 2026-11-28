@@ -416,9 +416,9 @@ extension AsrManager {
                     if value > maximum { maximum = value }
                 }
             case .float16:
-                let ptr = rawPtr.assumingMemoryBound(to: Float16.self)
+                let ptr = rawPtr.assumingMemoryBound(to: UInt16.self)
                 for token in 0..<vocabularySize {
-                    let value = Float(ptr[timeBase + token * tokenStride]) * invTemperature
+                    let value = Float16Conversion.toFloat32(ptr[timeBase + token * tokenStride]) * invTemperature
                     logits[token] = value
                     if value > maximum { maximum = value }
                 }

@@ -58,4 +58,30 @@ final class Float16ConversionTests: XCTestCase {
         }
         XCTAssertEqual(back, values)
     }
+
+    func testScalarAndSoftwareToFloat32MatchVImageAcrossAll65536BitPatterns() {
+        let allBits = (0...Int(UInt16.max)).map { UInt16($0) }
+        var vImageOut = [Float](repeating: 0, count: allBits.count)
+        allBits.withUnsafeBufferPointer { src in
+            vImageOut.withUnsafeMutableBufferPointer { dst in
+                Float16Conversion.toFloat32(src: src.baseAddress!, dst: dst.baseAddress!, count: allBits.count)
+            }
+        }
+        for (i, bits) in allBits.enumerated() {
+            let expected = vImageOut[i]
+            let scalar = Float16Conversion.toFloat32(bits)
+            let software = Float16Conversion.toFloat32Software(bits)
+            if expected.isNaN {
+                XCTAssertTrue(scalar.isNaN, "scalar NaN mismatch for \(String(format: "0x%04X", bits))")
+                XCTAssertTrue(software.isNaN, "software NaN mismatch for \(String(format: "0x%04X", bits))")
+            } else {
+                XCTAssertEqual(
+                    scalar.bitPattern, expected.bitPattern,
+                    "scalar bit mismatch for \(String(format: "0x%04X", bits))")
+                XCTAssertEqual(
+                    software.bitPattern, expected.bitPattern,
+                    "software bit mismatch for \(String(format: "0x%04X", bits))")
+            }
+        }
+    }
 }
