@@ -19,18 +19,21 @@ enum FileDownloader {
             let continuation: CheckedContinuation<Void, Error>
         }
 
-        private var heldDestinations: Set<String> = []
-        private var waiters: [String: [Waiter]] = [:]
+        // Key presence guarantees the destination is held; value holds FIFO waiters.
+        private var activeTransactions: [String: [Waiter]] = [:]
 
         func acquire(_ destination: String) async throws {
             try Task.checkCancellation()
-            guard !heldDestinations.insert(destination).inserted else { return }
+            if activeTransactions[destination] == nil {
+                activeTransactions[destination] = []
+                return
+            }
 
             let waiterID = UUID()
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 try await withCheckedThrowingContinuation { continuation in
-                    waiters[destination, default: []].append(
+                    activeTransactions[destination, default: []].append(
                         Waiter(id: waiterID, continuation: continuation))
                 }
             } onCancel: {
@@ -41,25 +44,24 @@ enum FileDownloader {
         }
 
         func release(_ destination: String) {
-            guard var destinationWaiters = waiters[destination], !destinationWaiters.isEmpty else {
-                waiters[destination] = nil
-                heldDestinations.remove(destination)
+            guard var destinationWaiters = activeTransactions[destination], !destinationWaiters.isEmpty else {
+                activeTransactions.removeValue(forKey: destination)
                 return
             }
 
             let next = destinationWaiters.removeFirst()
-            waiters[destination] = destinationWaiters.isEmpty ? nil : destinationWaiters
+            activeTransactions[destination] = destinationWaiters
             next.continuation.resume()
         }
 
         private func cancelWaiter(_ waiterID: UUID, for destination: String) {
-            guard var destinationWaiters = waiters[destination],
+            guard var destinationWaiters = activeTransactions[destination],
                 let index = destinationWaiters.firstIndex(where: { $0.id == waiterID })
             else {
                 return
             }
             let waiter = destinationWaiters.remove(at: index)
-            waiters[destination] = destinationWaiters.isEmpty ? nil : destinationWaiters
+            activeTransactions[destination] = destinationWaiters
             waiter.continuation.resume(throwing: CancellationError())
         }
     }
@@ -95,9 +97,9 @@ enum FileDownloader {
         }
     }
 
-    private struct ParallelRangeTaskOutcome: Sendable {
+    private struct ParallelRangeFailure: Sendable {
         let index: Int
-        let error: (any Error)?
+        let error: any Error
     }
 
     private final class ParallelRangeState: Sendable {
@@ -779,10 +781,10 @@ enum FileDownloader {
             progress: onProgress
         )
 
-        let failures: [ParallelRangeTaskOutcome] = await withTaskGroup(
-            of: ParallelRangeTaskOutcome.self
+        let failures: [ParallelRangeFailure] = await withTaskGroup(
+            of: ParallelRangeFailure?.self
         ) { group in
-            var failures: [ParallelRangeTaskOutcome] = []
+            var failures: [ParallelRangeFailure] = []
             var nextIndex = 0
             var stopped = false
 
@@ -804,9 +806,9 @@ enum FileDownloader {
                             config: config,
                             configuration: configuration
                         )
-                        return ParallelRangeTaskOutcome(index: range.index, error: nil)
+                        return nil
                     } catch {
-                        return ParallelRangeTaskOutcome(index: range.index, error: error)
+                        return ParallelRangeFailure(index: range.index, error: error)
                     }
                 }
             }
@@ -815,9 +817,9 @@ enum FileDownloader {
                 scheduleNext()
             }
 
-            while let outcome = await group.next() {
-                if outcome.error != nil {
-                    failures.append(outcome)
+            while let failure = await group.next() {
+                if let failure {
+                    failures.append(failure)
                     if !stopped {
                         stopped = true
                         group.cancelAll()
@@ -843,12 +845,8 @@ enum FileDownloader {
 
         if !failures.isEmpty {
             let ordered = failures.sorted { $0.index < $1.index }
-            let selected =
-                ordered.first { outcome in
-                    guard let error = outcome.error else { return false }
-                    return !RetryPolicy.isCancellation(error)
-                } ?? ordered[0]
-            let error = selected.error!
+            let selected = ordered.first { !RetryPolicy.isCancellation($0.error) } ?? ordered[0]
+            let error = selected.error
             if !(error is ParallelRangeError) {
                 persistParallelRangePrefix(
                     ranges: ranges,
@@ -1052,26 +1050,85 @@ enum FileDownloader {
 private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate, Sendable {
     private static let writeBufferSize = 1 * 1024 * 1024
 
-    private struct State {
-        var continuation: CheckedContinuation<HTTPURLResponse, Error>?
-        var task: URLSessionDataTask?
-        var handle: FileHandle?
+    private enum AbortReason {
+        case stalled
+        case writeFailed(Error)
+        case cancelled
+
+        var priority: Int {
+            switch self {
+            case .stalled: return 1
+            case .writeFailed: return 2
+            case .cancelled: return 3
+            }
+        }
+
+        mutating func escalate(to candidate: AbortReason) {
+            if candidate.priority > self.priority {
+                self = candidate
+            }
+        }
+
+        var isWriteFailed: Bool {
+            if case .writeFailed = self { return true }
+            return false
+        }
+    }
+
+    private struct FileSink {
+        let handle: FileHandle
         var pendingData = Data()
-        var bytesWritten: Int64 = 0
-        var expectedTotal: Int64 = -1
-        var expectedReceivedBytes: Int64 = -1
-        var writeError: Error?
-        var finished = false
-        var resolutionCommitted = false
-        var cancellationRequested = false
-        // Stall watchdog: `bytesAtWindowStart` snapshots `receivedBytes` at the
-        // top of each observation window; `stalled` records that the watchdog
-        // (not the caller) cancelled the task so completion surfaces a typed,
-        // retryable `.stalled` error instead of a bare cancellation.
+        var bytesWritten: Int64
+        let expectedTotal: Int64?
+
+        mutating func appendAndFlushIfNeeded(_ data: Data, bufferLimit: Int) throws -> (Int64, Int64)? {
+            pendingData.append(data)
+            guard pendingData.count >= bufferLimit else { return nil }
+            try handle.write(contentsOf: pendingData)
+            bytesWritten += Int64(pendingData.count)
+            pendingData.removeAll(keepingCapacity: true)
+            return (bytesWritten, expectedTotal ?? -1)
+        }
+
+        mutating func flushRemaining() throws -> (Int64, Int64)? {
+            guard !pendingData.isEmpty else { return nil }
+            try handle.write(contentsOf: pendingData)
+            bytesWritten += Int64(pendingData.count)
+            pendingData.removeAll(keepingCapacity: true)
+            return (bytesWritten, expectedTotal ?? -1)
+        }
+    }
+
+    private enum BodySink {
+        case discarding
+        case writing(FileSink)
+    }
+
+    private struct ActiveTransfer {
+        let continuation: CheckedContinuation<HTTPURLResponse, Error>
+        let task: URLSessionDataTask
         var watchdog: DispatchSourceTimer?
-        var receivedBytes: Int64 = 0
-        var bytesAtWindowStart: Int64 = 0
-        var stalled = false
+        var body: BodySink = .discarding
+        var receivedBytes: Int64
+        var bytesAtWindowStart: Int64
+        var expectedReceivedBytes: Int64?
+        var abort: AbortReason?
+    }
+
+    private struct FinalizingTransfer {
+        let continuation: CheckedContinuation<HTTPURLResponse, Error>
+        let abort: AbortReason?
+        let error: Error?
+        let response: HTTPURLResponse?
+        var cancelledDuringFinalProgress = false
+    }
+
+    private enum Phase {
+        case unattached
+        case cancelledBeforeAttach
+        case active(ActiveTransfer)
+        case finalizing(FinalizingTransfer)
+        case resolved
     }
 
     /// Serial queue that fires every download's stall-watchdog timer; shared so
@@ -1089,7 +1146,7 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
     private let validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)?
     // Holds the non-Sendable continuation and file handle; the lock (not
     // `@unchecked`) makes the delegate Sendable as URLSession requires.
-    private let state = OSAllocatedUnfairLock<State>(uncheckedState: State())
+    private let phase = OSAllocatedUnfairLock<Phase>(uncheckedState: .unattached)
 
     init(
         destination: URL,
@@ -1134,21 +1191,24 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
             timer.setEventHandler { [weak self] in self?.checkStall() }
             timer.resume()
         }
-        let shouldCancel = state.withLockUnchecked { st in
-            st.continuation = continuation
-            st.task = task
-            st.watchdog = timer
-            st.receivedBytes = resumeOffset
-            st.bytesAtWindowStart = resumeOffset
-            if st.cancellationRequested {
-                st.watchdog = nil
-                st.continuation = nil
-                st.finished = true
-                st.resolutionCommitted = true
+        let attached = phase.withLockUnchecked { current -> Bool in
+            switch current {
+            case .unattached:
+                current = .active(
+                    ActiveTransfer(
+                        continuation: continuation,
+                        task: task,
+                        watchdog: timer,
+                        receivedBytes: resumeOffset,
+                        bytesAtWindowStart: resumeOffset
+                    ))
+                return true
+            case .cancelledBeforeAttach, .active, .finalizing, .resolved:
+                current = .resolved
+                return false
             }
-            return st.cancellationRequested
         }
-        if shouldCancel {
+        if !attached {
             timer?.cancel()
             task.cancel()
             continuation.resume(throwing: CancellationError())
@@ -1156,37 +1216,57 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func cancel() {
-        let (task, watchdog) = state.withLockUnchecked {
-            st -> (URLSessionDataTask?, DispatchSourceTimer?) in
-            guard !st.resolutionCommitted else { return (nil, nil) }
-            st.cancellationRequested = true
-            let watchdog = st.watchdog
-            st.watchdog = nil
-            return (st.task, watchdog)
+        let (task, watchdog) = phase.withLockUnchecked {
+            current -> (URLSessionDataTask?, DispatchSourceTimer?) in
+            switch current {
+            case .unattached:
+                current = .cancelledBeforeAttach
+                return (nil, nil)
+            case .active(var transfer):
+                transfer.abort = Self.escalated(transfer.abort, with: .cancelled)
+                let watchdog = transfer.watchdog
+                transfer.watchdog = nil
+                let task = transfer.task
+                current = .active(transfer)
+                return (task, watchdog)
+            case .finalizing(var finalizing):
+                finalizing.cancelledDuringFinalProgress = true
+                current = .finalizing(finalizing)
+                return (nil, nil)
+            case .cancelledBeforeAttach, .resolved:
+                return (nil, nil)
+            }
         }
         watchdog?.cancel()
         task?.cancel()
     }
 
+    private static func escalated(_ existing: AbortReason?, with candidate: AbortReason) -> AbortReason {
+        guard var current = existing else { return candidate }
+        current.escalate(to: candidate)
+        return current
+    }
+
     /// One watchdog tick: cancel the task if the byte count advanced by less
-    /// than `minStallBytes` over the last window. `stalled` is set under the
+    /// than `minStallBytes` over the last window. `.stalled` is recorded under the
     /// lock before cancelling so `didCompleteWithError` reports `.stalled`.
     private func checkStall() {
-        let stalledTask = state.withLockUnchecked { st -> URLSessionTask? in
-            guard
-                !st.finished,
-                !st.stalled,
-                !st.cancellationRequested,
-                st.writeError == nil,
-                st.expectedReceivedBytes < 0 || st.receivedBytes < st.expectedReceivedBytes,
-                let task = st.task
+        let stalledTask = phase.withLockUnchecked { current -> URLSessionTask? in
+            guard case .active(var transfer) = current,
+                transfer.abort == nil,
+                transfer.expectedReceivedBytes.map({ transfer.receivedBytes < $0 }) ?? true
             else {
                 return nil
             }
-            let delta = st.receivedBytes - st.bytesAtWindowStart
-            st.bytesAtWindowStart = st.receivedBytes
-            guard delta < minStallBytes else { return nil }
-            st.stalled = true
+            let delta = transfer.receivedBytes - transfer.bytesAtWindowStart
+            transfer.bytesAtWindowStart = transfer.receivedBytes
+            guard delta < minStallBytes else {
+                current = .active(transfer)
+                return nil
+            }
+            transfer.abort = .stalled
+            let task = transfer.task
+            current = .active(transfer)
             return task
         }
         guard let stalledTask else { return }
@@ -1194,6 +1274,14 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
             "Download of \(path) stalled (<\(minStallBytes) bytes in \(Int(stallWindow))s); cancelling for retry."
         )
         stalledTask.cancel()
+    }
+
+    private func recordWriteError(_ error: Error) {
+        phase.withLockUnchecked { current in
+            guard case .active(var transfer) = current else { return }
+            transfer.abort = Self.escalated(transfer.abort, with: .writeFailed(error))
+            current = .active(transfer)
+        }
     }
 
     func urlSession(
@@ -1209,7 +1297,7 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         do {
             try validateResponse?(http)
         } catch {
-            state.withLockUnchecked { $0.writeError = error }
+            recordWriteError(error)
             completionHandler(.cancel)
             return
         }
@@ -1234,7 +1322,7 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
                 let base = appending ? resumeOffset : 0
                 // Content-Range carries the full object size on a 206; a plain
                 // 200 reports the full size via expectedContentLength.
-                let expectedTotal: Int64
+                let expectedTotal: Int64?
                 if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
                     let totalPart = contentRange.split(separator: "/").last,
                     let total = Int64(totalPart)
@@ -1243,21 +1331,24 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
                 } else if http.expectedContentLength >= 0 {
                     expectedTotal = base + http.expectedContentLength
                 } else {
-                    expectedTotal = -1
+                    expectedTotal = nil
                 }
-                state.withLockUnchecked {
-                    $0.handle = handle
-                    $0.pendingData.removeAll(keepingCapacity: true)
-                    $0.bytesWritten = base
-                    $0.receivedBytes = base
-                    $0.bytesAtWindowStart = base
-                    $0.expectedTotal = expectedTotal
-                    $0.expectedReceivedBytes =
-                        http.expectedContentLength >= 0
-                        ? base + http.expectedContentLength : -1
+                let expectedReceivedBytes: Int64? =
+                    http.expectedContentLength >= 0 ? base + http.expectedContentLength : nil
+                phase.withLockUnchecked { current in
+                    guard case .active(var transfer) = current else {
+                        try? handle.close()
+                        return
+                    }
+                    transfer.body = .writing(
+                        FileSink(handle: handle, bytesWritten: base, expectedTotal: expectedTotal))
+                    transfer.receivedBytes = base
+                    transfer.bytesAtWindowStart = base
+                    transfer.expectedReceivedBytes = expectedReceivedBytes
+                    current = .active(transfer)
                 }
             } catch {
-                state.withLockUnchecked { $0.writeError = error }
+                recordWriteError(error)
                 completionHandler(.cancel)
                 return
             }
@@ -1265,27 +1356,44 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         completionHandler(.allow)
     }
 
+    private enum DataAction {
+        case none
+        case emitProgress(written: Int64, expected: Int64)
+        case cancelTask(URLSessionDataTask)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let progress: (written: Int64, expected: Int64)? = state.withLockUnchecked { st in
-            guard let handle = st.handle, st.writeError == nil else { return nil }
+        let action = phase.withLockUnchecked { current -> DataAction in
+            guard case .active(var transfer) = current,
+                case .writing(var sink) = transfer.body,
+                transfer.abort?.isWriteFailed != true
+            else {
+                return .none
+            }
             do {
-                st.receivedBytes += Int64(data.count)
-                st.pendingData.append(data)
-                guard st.pendingData.count >= Self.writeBufferSize else { return nil }
-                try handle.write(contentsOf: st.pendingData)
-                st.bytesWritten += Int64(st.pendingData.count)
-                st.pendingData.removeAll(keepingCapacity: true)
-                return (st.bytesWritten, st.expectedTotal)
+                transfer.receivedBytes += Int64(data.count)
+                let progress = try sink.appendAndFlushIfNeeded(data, bufferLimit: Self.writeBufferSize)
+                transfer.body = .writing(sink)
+                current = .active(transfer)
+                if let progress {
+                    return .emitProgress(written: progress.0, expected: progress.1)
+                }
+                return .none
             } catch {
-                st.writeError = error
-                return nil
+                transfer.body = .writing(sink)
+                transfer.abort = Self.escalated(transfer.abort, with: .writeFailed(error))
+                let task = transfer.task
+                current = .active(transfer)
+                return .cancelTask(task)
             }
         }
-        if let progress {
-            onProgress?(progress.written, progress.expected)
-        } else if state.withLockUnchecked({ $0.writeError }) != nil {
-            let task = state.withLockUnchecked { $0.task }
-            task?.cancel()
+        switch action {
+        case .none:
+            break
+        case .emitProgress(let written, let expected):
+            onProgress?(written, expected)
+        case .cancelTask(let task):
+            task.cancel()
         }
     }
 
@@ -1297,58 +1405,75 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         let response = task.response as? HTTPURLResponse
         let path = self.path
         let stallWindow = self.stallWindow
-        // Extract the resume action under the lock, run it after releasing.
-        let completion = state.withLockUnchecked {
-            st -> (progress: (written: Int64, expected: Int64)?, resume: (() -> Void)?)? in
-            st.watchdog?.cancel()
-            st.watchdog = nil
-            guard !st.finished, let continuation = st.continuation else { return nil }
-            st.finished = true
-            st.continuation = nil
-            st.task = nil
-            var finalProgress: (written: Int64, expected: Int64)?
-            if st.writeError == nil, let handle = st.handle, !st.pendingData.isEmpty {
-                do {
-                    try handle.write(contentsOf: st.pendingData)
-                    st.bytesWritten += Int64(st.pendingData.count)
-                    st.pendingData.removeAll(keepingCapacity: true)
-                    finalProgress = (st.bytesWritten, st.expectedTotal)
-                } catch {
-                    st.writeError = error
-                }
-            }
-            try? st.handle?.close()
-            st.handle = nil
-            let writeError = st.writeError
-            let stalled = st.stalled
-            let resume = {
-                let cancellationRequested = self.state.withLockUnchecked { st in
-                    st.resolutionCommitted = true
-                    return st.cancellationRequested
-                }
-                if cancellationRequested {
-                    continuation.resume(throwing: CancellationError())
-                } else if let writeError {
-                    continuation.resume(throwing: writeError)
-                } else if stalled {
-                    // The watchdog cancelled a frozen transfer: surface a typed,
-                    // retryable error rather than the bare cancellation URLError
-                    // (which the retry layer treats as a caller abort).
-                    continuation.resume(
-                        throwing: DownloadError.stalled(path: path, window: stallWindow))
-                } else if let error {
-                    continuation.resume(throwing: error)
-                } else if let response {
-                    continuation.resume(returning: response)
-                } else {
-                    continuation.resume(throwing: DownloadError.invalidResponse)
-                }
-            }
-            return (finalProgress, resume)
+
+        enum CompletionStep {
+            case none
+            case finalize(watchdog: DispatchSourceTimer?, progress: (written: Int64, expected: Int64)?)
         }
-        if let progress = completion?.progress {
+
+        let step = phase.withLockUnchecked { current -> CompletionStep in
+            guard case .active(var transfer) = current else { return .none }
+            let watchdog = transfer.watchdog
+            transfer.watchdog = nil
+
+            var finalProgress: (written: Int64, expected: Int64)?
+            if case .writing(var sink) = transfer.body {
+                if transfer.abort?.isWriteFailed != true {
+                    do {
+                        finalProgress = try sink.flushRemaining()
+                    } catch {
+                        transfer.abort = Self.escalated(transfer.abort, with: .writeFailed(error))
+                    }
+                }
+                try? sink.handle.close()
+            }
+
+            current = .finalizing(
+                FinalizingTransfer(
+                    continuation: transfer.continuation,
+                    abort: transfer.abort,
+                    error: error,
+                    response: response
+                ))
+            return .finalize(watchdog: watchdog, progress: finalProgress)
+        }
+
+        guard case .finalize(let watchdog, let progress) = step else { return }
+        watchdog?.cancel()
+        if let progress {
             onProgress?(progress.written, progress.expected)
         }
-        completion?.resume?()
+
+        let resolved = phase.withLockUnchecked { current -> FinalizingTransfer? in
+            guard case .finalizing(let finalizing) = current else { return nil }
+            current = .resolved
+            return finalizing
+        }
+        guard let resolved else { return }
+
+        if resolved.cancelledDuringFinalProgress {
+            resolved.continuation.resume(throwing: CancellationError())
+            return
+        }
+        switch resolved.abort {
+        case .cancelled:
+            resolved.continuation.resume(throwing: CancellationError())
+        case .writeFailed(let writeError):
+            resolved.continuation.resume(throwing: writeError)
+        case .stalled:
+            // The watchdog cancelled a frozen transfer: surface a typed,
+            // retryable error rather than the bare cancellation URLError
+            // (which the retry layer treats as a caller abort).
+            resolved.continuation.resume(
+                throwing: DownloadError.stalled(path: path, window: stallWindow))
+        case nil:
+            if let error = resolved.error {
+                resolved.continuation.resume(throwing: error)
+            } else if let response = resolved.response {
+                resolved.continuation.resume(returning: response)
+            } else {
+                resolved.continuation.resume(throwing: DownloadError.invalidResponse)
+            }
+        }
     }
 }

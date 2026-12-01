@@ -131,6 +131,11 @@ struct ProgressReporter: Sendable {
 /// releasing the lock via a serialized latest-wins drain loop so emissions stay
 /// strictly monotonic without risking unfair-lock re-entry or deadlock.
 final class ConcurrentProgress: Sendable {
+    private enum EmissionState: Sendable {
+        case idle
+        case emitting(pending: DownloadProgress?)
+    }
+
     private struct Counters {
         /// Cumulative bytes reported so far by each still-downloading file.
         var inFlightBytes: [Int: Int64] = [:]
@@ -140,8 +145,7 @@ final class ConcurrentProgress: Sendable {
         /// boundary landing behind another file's live bytes never regresses.
         var maxBytes: Int64 = 0
         var maxFraction = 0.0
-        var pendingProgress: DownloadProgress?
-        var isEmitting = false
+        var emission: EmissionState = .idle
     }
 
     private let state = OSAllocatedUnfairLock<Counters>(initialState: Counters())
@@ -187,10 +191,10 @@ final class ConcurrentProgress: Sendable {
 
     private func enqueueAndDrain(_ update: @Sendable (inout Counters) -> Void) -> Int {
         let handler = reporter.handler
-        let (completedFiles, shouldDrain) = state.withLock { counters -> (Int, Bool) in
+        let (completedFiles, immediateProgress) = state.withLock { counters -> (Int, DownloadProgress?) in
             update(&counters)
             guard handler != nil else {
-                return (counters.completedFiles, false)
+                return (counters.completedFiles, nil)
             }
             let rawBytes = counters.completedBytes + counters.inFlightBytes.values.reduce(0, +)
             let clampedBytes = totalBytes > 0 ? min(max(rawBytes, 0), totalBytes) : max(rawBytes, 0)
@@ -201,32 +205,41 @@ final class ConcurrentProgress: Sendable {
                     completedBytes: counters.maxBytes, totalBytes: totalBytes,
                     completedFiles: counters.completedFiles, totalFiles: totalFiles)
             counters.maxFraction = max(counters.maxFraction, fraction)
-            counters.pendingProgress = DownloadProgress(
+            let progress = DownloadProgress(
                 fractionCompleted: counters.maxFraction,
                 phase: .downloading(completedFiles: counters.completedFiles, totalFiles: totalFiles),
                 downloadedBytes: totalBytes > 0 ? counters.maxBytes : nil,
                 totalBytes: totalBytes > 0 ? totalBytes : nil
             )
-            guard !counters.isEmitting else {
-                return (counters.completedFiles, false)
+            switch counters.emission {
+            case .idle:
+                counters.emission = .emitting(pending: nil)
+                return (counters.completedFiles, progress)
+            case .emitting:
+                counters.emission = .emitting(pending: progress)
+                return (counters.completedFiles, nil)
             }
-            counters.isEmitting = true
-            return (counters.completedFiles, true)
         }
 
-        guard shouldDrain, let handler else { return completedFiles }
+        guard let handler, var nextToEmit = immediateProgress else { return completedFiles }
 
         while true {
-            let next: DownloadProgress? = state.withLock { counters in
-                guard let pending = counters.pendingProgress else {
-                    counters.isEmitting = false
+            handler(nextToEmit)
+            let pendingNext = state.withLock { counters -> DownloadProgress? in
+                switch counters.emission {
+                case .idle:
+                    return nil
+                case .emitting(let pending):
+                    if let pending {
+                        counters.emission = .emitting(pending: nil)
+                        return pending
+                    }
+                    counters.emission = .idle
                     return nil
                 }
-                counters.pendingProgress = nil
-                return pending
             }
-            guard let progress = next else { break }
-            handler(progress)
+            guard let pendingNext else { break }
+            nextToEmit = pendingNext
         }
 
         return completedFiles

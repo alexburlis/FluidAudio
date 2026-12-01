@@ -91,26 +91,13 @@ public actor SlidingWindowAsrManager {
 
     // ASR components
     private var asrManager: AsrManager?
-    private var recognizerTask: Task<Void, Never>?
+    private var streamMode: SlidingWindowStreamMode = .idle
     private var audioSource: AudioSource = .microphone
-
-    // The ordered input API bypasses the legacy PCM AsyncStream entirely. One
-    // owned task is retained so cancel/finish can await the actual decoder owner.
-    private enum OrderedInputState: Equatable { case starting, running, finishing, finished, cancelled, failed }
-    private var orderedInputState: OrderedInputState?
-    private var orderedInputTask: Task<Void, Never>?
-    private var orderedFinishTask: Task<String, Error>?
-    private var orderedAcceptedSamples = 0
-    private var orderedProcessedSamples = 0
-    private var orderedInFlightSamples = 0
-    private var orderedHighWaterSamples = 0
 
     /// Sample accounting for the awaited input API. Overlapping decoder context
     /// does not count as newly accepted audio. Pending audio never exceeds one append.
     public var orderedAudioProgress: SlidingWindowAudioProgress {
-        SlidingWindowAudioProgress(
-            acceptedSamples: orderedAcceptedSamples, processedSamples: orderedProcessedSamples,
-            inFlightSamples: orderedInFlightSamples, highWaterSamples: orderedHighWaterSamples)
+        streamMode.orderedProgress
     }
 
     // Decoder state for this sliding window session
@@ -234,7 +221,7 @@ public actor SlidingWindowAsrManager {
     /// Load pre-loaded ASR models
     /// - Parameter models: Pre-loaded ASR models to use
     public func loadModels(_ models: AsrModels) async throws {
-        guard orderedInputState == nil else { throw SlidingWindowAsrError.invalidStreamState }
+        guard streamMode.canStartLegacyOrLoadModels else { throw SlidingWindowAsrError.invalidStreamState }
         logger.info("Loading SlidingWindowAsrManager with provided models")
 
         // Configure ASR manager with provided models
@@ -253,7 +240,7 @@ public actor SlidingWindowAsrManager {
     ///   (left + chunk + right context) exceeds the model's maximum input size,
     ///   `ASRError.notInitialized` if models are not loaded
     public func startStreaming(source: AudioSource = .microphone) async throws {
-        guard orderedInputState == nil else { throw SlidingWindowAsrError.invalidStreamState }
+        guard streamMode.canStartLegacyOrLoadModels else { throw SlidingWindowAsrError.invalidStreamState }
         try config.validate()
 
         guard asrManager != nil else {
@@ -286,7 +273,7 @@ public actor SlidingWindowAsrManager {
         startTime = Date()
 
         // Start background recognition task
-        recognizerTask = Task {
+        let task = Task {
             logger.info("Recognition task started, waiting for audio...")
 
             for await pcmBuffer in self.inputSequence {
@@ -320,6 +307,7 @@ public actor SlidingWindowAsrManager {
 
             logger.info("Recognition task completed")
         }
+        streamMode = .legacyPCM(recognizerTask: task)
 
         logger.info("Sliding-window ASR engine started successfully")
     }
@@ -329,15 +317,14 @@ public actor SlidingWindowAsrManager {
     /// each awaited append acknowledges decoder consumption and creates no PCM queue.
     public func startOrderedStreaming(source: AudioSource = .microphone) async throws {
         try config.validate()
-        guard orderedInputState == nil, recognizerTask == nil else {
+        guard case .idle = streamMode else {
             throw SlidingWindowAsrError.invalidStreamState
         }
         guard asrManager != nil else { throw ASRError.notInitialized }
-        orderedInputState = .starting
+        try streamMode.beginOrderedStart()
         audioSource = source
         try await reset()
-        guard orderedInputState == .starting else { throw CancellationError() }
-        orderedInputState = .running
+        try streamMode.completeOrderedStart()
     }
 
     /// Append owned 16 kHz mono samples and wait until their ready windows finish.
@@ -345,39 +332,35 @@ public actor SlidingWindowAsrManager {
     /// window per call is rejected before acceptance; it is never queued or dropped.
     public func appendAudioSamples(_ samples: [Float]) async throws {
         try Task.checkCancellation()
-        guard orderedInputState == .running else {
-            if orderedInputState == .cancelled { throw CancellationError() }
-            throw SlidingWindowAsrError.invalidStreamState
-        }
-        guard orderedInputTask == nil else { throw SlidingWindowAsrError.bufferOverflow }
+        try streamMode.validateCanAppend()
         guard samples.count <= ASRConstants.maxModelSamples else { throw SlidingWindowAsrError.bufferOverflow }
         guard samples.allSatisfy({ $0.isFinite }) else {
             throw SlidingWindowAsrError.invalidConfiguration("Audio samples must be finite")
         }
         guard !samples.isEmpty else { return }
-        orderedAcceptedSamples += samples.count
-        orderedInFlightSamples = samples.count
-        orderedHighWaterSamples = max(orderedHighWaterSamples, samples.count)
+        streamMode.recordAppendAccepted(sampleCount: samples.count)
         let failuresBefore = failedWindowCount
         let task = Task { await self.appendSamplesAndProcess(samples) }
-        orderedInputTask = task
+        streamMode.attachAppendTask(task)
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
             task.cancel()
         }
-        orderedInputTask = nil
-        orderedInFlightSamples = 0
-        if Task.isCancelled || task.isCancelled || orderedInputState == .cancelled {
+        let cancelled = Task.isCancelled || task.isCancelled || streamMode.isOrderedCancelled
+        let windowFailed = failedWindowCount != failuresBefore
+        let becameFailed = streamMode.completeAppend(
+            sampleCount: samples.count, cancelled: cancelled, windowFailed: windowFailed)
+        if cancelled {
             await cancel()
             throw CancellationError()
         }
-        guard failedWindowCount == failuresBefore else {
-            orderedInputState = .failed
-            updateContinuation?.finish()
+        if windowFailed {
+            if becameFailed {
+                updateContinuation?.finish()
+            }
             throw SlidingWindowAsrError.incompleteTranscription(failedWindows: failedWindowCount)
         }
-        orderedProcessedSamples += samples.count
     }
 
     /// Close input, await accepted work and the true final tail, and return once.
@@ -385,53 +368,51 @@ public actor SlidingWindowAsrManager {
     /// terminal task; cancellation cannot be returned as successful partial text.
     public func finishOrderedStreaming() async throws -> String {
         try Task.checkCancellation()
-        if orderedInputState == .cancelled { throw CancellationError() }
-        if let task = orderedFinishTask { return try await task.value }
-        guard orderedInputState == .running || orderedInputState == .failed else {
-            throw SlidingWindowAsrError.invalidStreamState
-        }
-        orderedInputState = .finishing
-        let inputTask = orderedInputTask
-        let task = Task { () throws -> String in
-            await inputTask?.value
-            try Task.checkCancellation()
-            await self.flushRemaining()
-            try Task.checkCancellation()
-            guard self.failedWindowCount == 0 else {
-                throw SlidingWindowAsrError.incompleteTranscription(failedWindows: self.failedWindowCount)
+        switch try streamMode.prepareFinishOrdered() {
+        case .awaitExisting(let existingTask):
+            return try await existingTask.value
+        case .startNew(let inputTask):
+            let task = Task { () throws -> String in
+                await inputTask?.value
+                try Task.checkCancellation()
+                await self.flushRemaining()
+                try Task.checkCancellation()
+                guard self.failedWindowCount == 0 else {
+                    throw SlidingWindowAsrError.incompleteTranscription(failedWindows: self.failedWindowCount)
+                }
+                let text = try await self.buildFinalTranscript()
+                try Task.checkCancellation()
+                if self.streamMode.completeFinishOrdered() {
+                    self.updateContinuation?.finish()
+                }
+                return text
             }
-            let text = try await self.buildFinalTranscript()
-            try Task.checkCancellation()
-            self.orderedInputState = .finished
-            self.updateContinuation?.finish()
-            return text
-        }
-        orderedFinishTask = task
-        do {
-            return try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
+            streamMode.attachFinishTask(task)
+            do {
+                return try await withTaskCancellationHandler {
+                    try await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+            } catch {
+                if error is CancellationError {
+                    await cancel()
+                } else if streamMode.failFinishOrdered(with: task) {
+                    updateContinuation?.finish()
+                }
+                throw error
             }
-        } catch {
-            if error is CancellationError {
-                await cancel()
-            } else {
-                orderedInputState = .failed
-                updateContinuation?.finish()
-            }
-            throw error
         }
     }
 
     /// Stream audio data for transcription
     /// - Parameter buffer: Audio buffer in any format (will be converted to 16kHz mono)
     public func streamAudio(_ buffer: AVAudioPCMBuffer) {
-        guard orderedInputState == nil else {
+        guard !streamMode.isOrdered else {
             logger.error("PCM input is not accepted by an ordered sample stream")
             failedWindowCount += 1
             lastWindowError = .invalidStreamState
-            if orderedInputState == .running { orderedInputState = .failed }
+            streamMode.failRunningOnLegacyStreamAudio()
             return
         }
         hasAcceptedAudio = true
@@ -445,7 +426,7 @@ public actor SlidingWindowAsrManager {
         // Pre-stream and legacy consumers use a bounded newest-64 buffer to avoid
         // unbounded memory growth if a consumer subscribes before startOrderedStreaming
         // or lags behind emission.
-        AsyncStream(bufferingPolicy: orderedInputState == nil ? .bufferingNewest(64) : .bufferingNewest(1)) {
+        AsyncStream(bufferingPolicy: !streamMode.isOrdered ? .bufferingNewest(64) : .bufferingNewest(1)) {
             continuation in
             self.updateContinuation = continuation
 
@@ -460,13 +441,14 @@ public actor SlidingWindowAsrManager {
     /// Finish streaming and get the final transcription
     /// - Returns: The complete transcription text
     public func finish() async throws -> String {
-        if orderedInputState != nil { return try await finishOrderedStreaming() }
+        if streamMode.isOrdered { return try await finishOrderedStreaming() }
         logger.info("Finishing sliding-window ASR...")
 
         // Signal end of input
         inputBuilder.finish()
 
         // Wait for recognition task to complete (it handles its own errors and never throws)
+        let recognizerTask = streamMode.finishLegacyAndResetToIdle()
         await recognizerTask?.value
 
         // Surface total failure: every window errored, so the transcript is empty
@@ -529,7 +511,7 @@ public actor SlidingWindowAsrManager {
 
     /// Reset the transcriber for a new session
     public func reset() async throws {
-        guard orderedInputState == nil || orderedInputState == .starting else {
+        guard streamMode.canReset else {
             throw SlidingWindowAsrError.invalidStreamState
         }
         failTokenStream(CancellationError())
@@ -574,22 +556,19 @@ public actor SlidingWindowAsrManager {
     /// Cancel streaming and wait for the recognizer to exit before returning.
     /// An in-flight model prediction may finish before cancellation completes.
     public func cancel() async {
-        if orderedInputState != nil { orderedInputState = .cancelled }
+        let handles = streamMode.cancelAndDetach()
         failTokenStream(CancellationError())
         inputBuilder.finish()
-        let task = recognizerTask
-        task?.cancel()
-        orderedInputTask?.cancel()
-        orderedFinishTask?.cancel()
+        handles.legacyTask?.cancel()
+        handles.orderedInputTask?.cancel()
+        handles.orderedFinishTask?.cancel()
         updateContinuation?.finish()
         // Core ML calls may not stop immediately. Await their owner before clearing
         // session state or allowing a caller to release/reuse the model lease.
-        await orderedInputTask?.value
-        _ = await orderedFinishTask?.result
-        orderedInputTask = nil
-        orderedInFlightSamples = 0
+        await handles.orderedInputTask?.value
+        _ = await handles.orderedFinishTask?.result
         // A cancelled recognizer returns normally at its next cancellation check.
-        await task?.value
+        await handles.legacyTask?.value
         sampleBuffer.removeAll()
         accumulatedTokens.removeAll()
         accumulatedTokenTimestamps.removeAll()
