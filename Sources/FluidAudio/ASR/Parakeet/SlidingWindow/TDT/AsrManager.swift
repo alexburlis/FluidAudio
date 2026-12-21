@@ -76,6 +76,35 @@ public actor AsrManager {
         config.seamGapRepairMinGapSeconds
     }
 
+    /// Prepare reusable interior windows of a growing v3 no-mel recording. Returns a suggested
+    /// next input sample count. Silence or a changed recording can invalidate this prediction.
+    /// Finalize with normal transcribe using the same recording-scoped context.
+    public func prepareBatchWindows(
+        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
+    ) async throws -> Int? {
+        guard isAvailable, let models = asrModels else { throw ASRError.notInitialized }
+        guard samples.count > ASRConstants.maxModelSamples, models.version.isV3Family,
+            !melChunkContext, !dualDecodeArbitration
+        else { return nil }
+        try Task.checkCancellation()
+        async let tables = models.seamCache.tables(for: models)
+        let processor = ChunkProcessor(audioSamples: samples, reuse: reuse.cache)
+        let next = try await processor.prepareInteriorWindows(
+            using: self, modelVersion: models.version, language: language)
+        _ = await tables
+        return next
+    }
+
+    internal func seamTables(reuse: BatchWindowReuseCache?) async -> SeamVocabulary {
+        #if DEBUG
+        if reuse?.rebuildSeamTables == true || asrModels?.vocabulary != vocabulary {
+            return SeamVocabulary(vocabulary, version: modelVersion)
+        }
+        #endif
+        guard let models = asrModels else { return SeamVocabulary(vocabulary, version: modelVersion) }
+        return await models.seamCache.tables(for: models)
+    }
+
     /// Cached vocabulary loaded once during initialization
     internal var vocabulary: [Int: String] = [:]
     /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
@@ -303,7 +332,7 @@ public actor AsrManager {
         initialTimeIndexOverride: Int? = nil
     ) async throws -> TdtHypothesis {
         // Route to appropriate decoder based on model version
-        guard let models = asrModels, let decoder_ = decoderModel, let joint = jointModel else {
+        guard let models = asrModels, let loadedDecoder = decoderModel, let joint = jointModel else {
             throw ASRError.notInitialized
         }
 
@@ -344,7 +373,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: loadedDecoder,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
@@ -363,7 +392,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: loadedDecoder,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,
@@ -392,7 +421,7 @@ public actor AsrManager {
                 encoderOutput: encoderOutput,
                 encoderSequenceLength: encoderSequenceLength,
                 actualAudioFrames: actualAudioFrames,
-                decoderModel: decoder_,
+                decoderModel: loadedDecoder,
                 jointModel: joint,
                 decoderState: &decoderState,
                 contextFrameAdjustment: contextFrameAdjustment,

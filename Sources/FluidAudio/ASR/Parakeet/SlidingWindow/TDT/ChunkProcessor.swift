@@ -774,28 +774,9 @@ struct ChunkProcessor {
         modelVersion: AsrModelVersion?,
         pauseCutWindows: Bool = false
     ) throws -> [PlannedWindow] {
-        let layout = chunkLayout(melChunkContext: melChunkContext, modelVersion: modelVersion)
-        let endAligned = Self.supportsSuppressedPrefix(modelVersion)
-        let speechEnd = endAligned ? try speechEndSamples() : totalSamples
-        let chunkStarts = try chunkStarts(
-            warmupPrefixSamples: layout.warmupPrefixSamples,
-            chunkSamples: layout.chunkSamples,
-            strideSamples: layout.strideSamples,
-            preferSilenceAlignment: !melChunkContext && modelVersion?.isV3Family == true,
-            contentEndSamples: speechEnd,
-            preferLatePause: pauseCutWindows
-        )
-        return Self.planWindows(
-            chunkStarts: chunkStarts,
-            chunkSamples: layout.chunkSamples,
-            strideSamples: layout.strideSamples,
-            warmupPrefixSamples: layout.warmupPrefixSamples,
-            melContextSamples: layout.melContextSamples,
-            totalSamples: totalSamples,
-            speechEnd: speechEnd,
-            endAligned: endAligned,
-            pauseCutWindows: pauseCutWindows
-        )
+        try windowPlan(
+            melChunkContext: melChunkContext, modelVersion: modelVersion, pauseCutWindows: pauseCutWindows
+        ).windows
     }
 
     internal func mergeTokenWindowsForTesting(
@@ -822,6 +803,74 @@ struct ChunkProcessor {
     /// Convenience initializer for in-memory audio samples.
     init(audioSamples: [Float], reuse: BatchWindowReuseCache? = nil) {
         self.init(sampleSource: ArrayAudioSampleSource(samples: audioSamples), reuse: reuse)
+    }
+
+    /// One plan for preparation and final transcription. Recalculate the speech end, pause cuts
+    /// and quiet-tail gate on every snapshot. Only the exact decode key authorizes reuse.
+    private func windowPlan(
+        melChunkContext: Bool, modelVersion: AsrModelVersion?, pauseCutWindows: Bool
+    ) throws -> (windows: [PlannedWindow], threshold: Float?, nextSample: Int?) {
+        let layout = chunkLayout(melChunkContext: melChunkContext, modelVersion: modelVersion)
+        let endAligned = Self.supportsSuppressedPrefix(modelVersion)
+        let speechEnd = endAligned ? try speechEndSamples() : totalSamples
+        let chunkStarts = try chunkStarts(
+            warmupPrefixSamples: layout.warmupPrefixSamples,
+            chunkSamples: layout.chunkSamples,
+            strideSamples: layout.strideSamples,
+            preferSilenceAlignment: !melChunkContext && modelVersion?.isV3Family == true,
+            contentEndSamples: speechEnd,
+            preferLatePause: pauseCutWindows
+        )
+        let windows = Self.planWindows(
+            chunkStarts: chunkStarts,
+            chunkSamples: layout.chunkSamples,
+            strideSamples: layout.strideSamples,
+            warmupPrefixSamples: layout.warmupPrefixSamples,
+            melContextSamples: layout.melContextSamples,
+            totalSamples: totalSamples,
+            speechEnd: speechEnd,
+            endAligned: endAligned,
+            pauseCutWindows: pauseCutWindows
+        )
+        let threshold = endAligned ? try adaptiveSpeechRmsThreshold() : nil
+        // End alignment can backfill a short final window. Its visible start, not the
+        // temporary backfill, predicts when another window can follow it.
+        let nextSample = windows.last.map { $0.start + layout.chunkSamples + 1 }
+        return (windows, threshold, nextSample)
+    }
+
+    private static func decodeWindow(
+        _ window: PlannedWindow, samples: [Float], threshold: Float?, modelVersion: AsrModelVersion?,
+        using manager: AsrManager, decoderLayers: Int, maxModelSamples: Int,
+        language: Language?, reuse: BatchWindowReuseCache?
+    ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], durations: [Int]) {
+        try await transcribeChunk(
+            samples: samples, contextSamples: window.contextSamples, chunkStart: window.chunkStartOffset,
+            isLastChunk: window.isLastChunk,
+            flushPendingTokens: flushesPendingTokens(
+                isLastChunk: window.isLastChunk, modelVersion: modelVersion,
+                quietTail: threshold.map { hasQuietTail(samples, rmsThreshold: $0) } ?? false),
+            using: manager, decoderLayers: decoderLayers, maxModelSamples: maxModelSamples, language: language,
+            emitTokensAfterFrame: window.emitTokensAfterFrame,
+            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0, reuse: reuse)
+    }
+
+    func prepareInteriorWindows(
+        using manager: AsrManager, modelVersion: AsrModelVersion, language: Language?
+    ) async throws -> Int? {
+        let (windows, threshold, nextSample) = try windowPlan(
+            melChunkContext: false, modelVersion: modelVersion, pauseCutWindows: await manager.hasEncoderLadder)
+        // Normally only one new window. No worker pool, provisional last decode,
+        // host progress, merging, gap repair or text assembly during capture.
+        for window in windows where !window.isLastChunk {
+            try Task.checkCancellation()
+            let samples = try readSamples(offset: window.contextStart, count: window.audioEnd - window.contextStart)
+            _ = try await Self.decodeWindow(
+                window, samples: samples, threshold: threshold, modelVersion: modelVersion,
+                using: manager, decoderLayers: modelVersion.decoderLayers, maxModelSamples: maxModelSamples,
+                language: language, reuse: reuse)
+        }
+        return nextSample
     }
 
     func process(
@@ -857,45 +906,9 @@ struct ChunkProcessor {
             )
         }
 
-        let layout = chunkLayout(melChunkContext: melChunkContext, modelVersion: modelVersion)
-        let melContextSamples = layout.melContextSamples
-        let warmupPrefixSamples = layout.warmupPrefixSamples
-        let chunkSamples = layout.chunkSamples
-        let strideSamples = layout.strideSamples
-        let endAligned = Self.supportsSuppressedPrefix(modelVersion)
-        // Resolve the model-specific terminal boundary before planning or
-        // warmup so every later decision uses the same content identity.
-        let speechEnd = endAligned ? try speechEndSamples() : totalSamples
-        // With a ladder encoder a window that ends at the pause the next one
-        // starts from costs only the audio it holds, and the pause makes the
-        // overlap unnecessary at that seam.
-        let pauseCutWindows = await manager.hasEncoderLadder
-        let chunkStarts = try self.chunkStarts(
-            warmupPrefixSamples: warmupPrefixSamples,
-            chunkSamples: chunkSamples,
-            strideSamples: strideSamples,
-            preferSilenceAlignment: !melChunkContext && modelVersion?.isV3Family == true,
-            contentEndSamples: speechEnd,
-            preferLatePause: pauseCutWindows
-        )
-
-        // An interior window whose tail is a pause flushes its pending
-        // tokens like the last window (issue #1110); the gate is the
-        // recording-level speech threshold the repair pass uses.
-        let flushRmsThreshold = endAligned ? try adaptiveSpeechRmsThreshold() : nil
-        // Fixed before any task starts, so `windowCount` is the number of
-        // windows that decode rather than the number of planned starts.
-        let plan = Self.planWindows(
-            chunkStarts: chunkStarts,
-            chunkSamples: chunkSamples,
-            strideSamples: strideSamples,
-            warmupPrefixSamples: warmupPrefixSamples,
-            melContextSamples: melContextSamples,
-            totalSamples: totalSamples,
-            speechEnd: speechEnd,
-            endAligned: endAligned,
-            pauseCutWindows: pauseCutWindows
-        )
+        let (plan, flushRmsThreshold, _) = try windowPlan(
+            melChunkContext: melChunkContext, modelVersion: modelVersion,
+            pauseCutWindows: await manager.hasEncoderLadder)
 
         var chunkOutputs: [[TokenWindow]?] = Array(repeating: nil, count: plan.count)
         // Each chunk's window in global frames, kept in step with
@@ -938,26 +951,10 @@ struct ChunkProcessor {
 
                 group.addTask {
                     let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                        try await Self
-                        .transcribeChunk(
-                            samples: chunkSamplesArray,
-                            contextSamples: window.contextSamples,
-                            chunkStart: window.chunkStartOffset,
-                            isLastChunk: window.isLastChunk,
-                            flushPendingTokens: Self.flushesPendingTokens(
-                                isLastChunk: window.isLastChunk,
-                                modelVersion: modelVersion,
-                                quietTail: flushRmsThreshold.map {
-                                    Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
-                                } ?? false),
-                            using: worker,
-                            decoderLayers: decoderLayers,
-                            maxModelSamples: maxModelSamples,
-                            language: language,
-                            emitTokensAfterFrame: window.emitTokensAfterFrame,
-                            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
-                            reuse: reuse
-                        )
+                        try await Self.decodeWindow(
+                            window, samples: chunkSamplesArray, threshold: flushRmsThreshold,
+                            modelVersion: modelVersion, using: worker, decoderLayers: decoderLayers,
+                            maxModelSamples: maxModelSamples, language: language, reuse: reuse)
 
                     guard
                         windowTokens.count == windowTimestamps.count
@@ -1011,11 +1008,14 @@ struct ChunkProcessor {
             )
         }
 
+        var tables: SeamVocabulary?
         if orderedChunkOutputs.count > 1 {
             let vocabulary = await manager.vocabulary
-            let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
-            let caseVariantIds = Self.caseVariantCanonicalIds(vocabulary: vocabulary)
-            let punctuationTokenIds = Self.punctuationTokenIds(vocabulary: vocabulary)
+            let seam = await manager.seamTables(reuse: reuse)
+            tables = seam
+            let spliceSafeTokenIds = seam.spliceSafe
+            let caseVariantIds = seam.caseVariants
+            let punctuationTokenIds = seam.punctuation
             for (index, chunk) in orderedChunkOutputs.enumerated().dropFirst() {
                 mergedTokens = mergeChunks(
                     mergedTokens,
@@ -1048,9 +1048,14 @@ struct ChunkProcessor {
         // Post-merge repair pass re-decodes seam gaps the merger dropped
         // (issue #758) — see "Post-Merge Repair Passes" in
         // Documentation/ASR/LongTranscription.md.
-        if orderedChunkOutputs.count > 1, mergedTokens.count > 1, await manager.seamGapRepair {
+        if let tables, mergedTokens.count > 1, await manager.seamGapRepair {
             let vocabulary = await manager.vocabulary
-            let spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
+            var spliceSafeTokenIds = tables.spliceSafe
+            #if DEBUG
+            if reuse?.rebuildSeamTables == true {
+                spliceSafeTokenIds = Self.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
+            }
+            #endif
             let minGapSeconds = await manager.seamGapRepairMinGapSeconds
             // Already measured for the pause-ending flush gate on the V3 family.
             let speechRmsThreshold = try flushRmsThreshold ?? adaptiveSpeechRmsThreshold()

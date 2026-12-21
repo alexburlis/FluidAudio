@@ -110,6 +110,8 @@ public struct AsrModels: Sendable {
     public let encoderLadder: [EncoderLadderFunction]
     public let configuration: MLModelConfiguration
     public let vocabulary: [Int: String]
+    // Shared by managers using this exact, immutable model load. Short requests never build the tables.
+    let seamCache = SeamVocabulary.Cache()
     public let version: AsrModelVersion
 
     private static let logger = AppLogger(category: "AsrModels")
@@ -963,6 +965,30 @@ public enum AsrModelsError: LocalizedError, Sendable {
         case .modelCompilationFailed(let reason):
             return
                 "Failed to compile ASR models: \(reason). Try deleting the models and re-downloading."
+        }
+    }
+}
+
+/// Token classifications for window merging and seam-gap repair.
+struct SeamVocabulary: Sendable {
+    let spliceSafe: Set<Int>?
+    let caseVariants: [Int: Int]?
+    let punctuation: Set<Int>?
+
+    init(_ vocabulary: [Int: String], version: AsrModelVersion?) {
+        spliceSafe = ChunkProcessor.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: version)
+        caseVariants = ChunkProcessor.caseVariantCanonicalIds(vocabulary: vocabulary)
+        punctuation = ChunkProcessor.punctuationTokenIds(vocabulary: vocabulary)
+    }
+
+    actor Cache {
+        private var value: SeamVocabulary?
+
+        func tables(for models: AsrModels) -> SeamVocabulary {
+            if let value { return value }
+            let tables = SeamVocabulary(models.vocabulary, version: models.version)
+            value = tables
+            return tables
         }
     }
 }

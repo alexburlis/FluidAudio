@@ -31,6 +31,18 @@ public final class BatchWindowReuseContext: Sendable {
         cache = BatchWindowReuseCache(maximumEntries: maximumEntries)
     }
 
+    #if DEBUG
+    /// Count any provisional final windows retained before Stop.
+    public func finalWindowCountForTesting() async -> Int {
+        await cache.finalWindowCountForTesting()
+    }
+
+    /// Replay the pre-cache merge and repair work for a controlled comparison.
+    public init(maximumEntries: Int, rebuildSeamTablesForTesting: Bool) {
+        cache = BatchWindowReuseCache(maximumEntries: maximumEntries, rebuildSeamTables: rebuildSeamTablesForTesting)
+    }
+    #endif
+
     public func statistics() async -> Statistics {
         await cache.statistics()
     }
@@ -83,7 +95,12 @@ internal actor BatchWindowReuseCache {
     private var hits = 0
     private var misses = 0
 
-    init(maximumEntries: Int) { self.maximumEntries = max(1, min(32, maximumEntries)) }
+    let rebuildSeamTables: Bool
+
+    init(maximumEntries: Int, rebuildSeamTables: Bool = false) {
+        self.maximumEntries = max(1, min(32, maximumEntries))
+        self.rebuildSeamTables = rebuildSeamTables
+    }
 
     func value(for key: Key) -> Value? {
         guard let value = values[key] else {
@@ -105,6 +122,12 @@ internal actor BatchWindowReuseCache {
             values.removeValue(forKey: retired)
         }
     }
+
+    #if DEBUG
+    func finalWindowCountForTesting() -> Int {
+        values.keys.filter(\.isLastChunk).count
+    }
+    #endif
 
     func statistics() -> BatchWindowReuseContext.Statistics {
         .init(hits: hits, misses: misses, entries: values.count, pcmBytes: values.keys.reduce(0) { $0 + $1.pcm.count })
