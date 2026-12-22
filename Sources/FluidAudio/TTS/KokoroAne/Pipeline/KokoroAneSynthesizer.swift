@@ -93,21 +93,18 @@ public struct KokoroAneSynthesizer {
                 have: tA, cap: KokoroAneConstants.maxAcousticFrames)
         }
 
-        let predDurArr = try KokoroAneArrays.int32Array(
-            shape: [1, predDur.count], from: predDur)
         let dArr = try rebuild16(postOut, key: "d", stage: .postAlbert)
         let tEnArr = try rebuild16(postOut, key: "t_en", stage: .postAlbert)
 
         // ── 3: Alignment ─────────────────────────────────────────────
+        // Copied natively, like v3 (#1198): the `KokoroAlignment` graph traps in BNNS
+        // under `.cpuAndNeuralEngine` whenever a chunk has exactly 48 tokens (#1172,
+        // #1201). The copy gives the graph's output bit for bit.
         try Task.checkCancellation()
-        let alignModel = try await store.model(for: .alignment)
-        let alignOut = try await predict(
-            stage: .alignment, model: alignModel,
-            inputs: ["pred_dur": predDurArr, "d": dArr, "t_en": tEnArr],
-            timing: &timings.alignment
-        )
-        let enArr = try rebuild16(alignOut, key: "en", stage: .alignment)
-        let asrArr = try rebuild16(alignOut, key: "asr", stage: .alignment)
+        let clock = ContinuousClock()
+        let alignStart = clock.now
+        let (enArr, asrArr) = try KokoroAneV3Alignment.expand(d: dArr, tEn: tEnArr, durations: predDur)
+        timings.alignment = milliseconds(alignStart.duration(to: clock.now))
 
         // ── 4: Prosody ───────────────────────────────────────────────
         try Task.checkCancellation()
@@ -141,12 +138,16 @@ public struct KokoroAneSynthesizer {
         )
 
         // ── 6: Vocoder (fp16 boundary) ───────────────────────────────
+        // The bundle follows the pass's frame count under `.automatic` on the CPU path (#1135).
         try Task.checkCancellation()
         let f0F16 = try KokoroAneArrays.float16Array(shape: f0Shape, from: f0Raw)
         let nF16 = try KokoroAneArrays.float16Array(shape: nShape, from: nRaw)
         let xs0F16 = try rebuild16(noiseOut, key: "x_source_0", stage: .noise)
         let xs1F16 = try rebuild16(noiseOut, key: "x_source_1", stage: .noise)
-        let vocoderModel = try await store.model(for: .vocoder)
+        // The first pass that needs the fp32 bundle loads it; that wait is charged to this stage.
+        let vocoderStart = clock.now
+        let vocoderModel = try await store.vocoderModel(acousticFrames: tA)
+        let vocoderLoad = milliseconds(vocoderStart.duration(to: clock.now))
         let vocOut = try await predict(
             stage: .vocoder, model: vocoderModel,
             inputs: [
@@ -159,6 +160,7 @@ public struct KokoroAneSynthesizer {
             ],
             timing: &timings.vocoder
         )
+        timings.vocoder += vocoderLoad
 
         // ── 7: Tail (fp32 iSTFT) ─────────────────────────────────────
         // Discard "anchor"; use only "x_pre".
@@ -208,6 +210,7 @@ public struct KokoroAneSynthesizer {
         inputs: [String: MLMultiArray],
         timing: inout Double
     ) async throws -> MLFeatureProvider {
+        KokoroAneArrays.assertOverreadSafe(inputs, stage: stage.rawValue)
         let provider = try MLDictionaryFeatureProvider(
             dictionary: inputs.mapValues { MLFeatureValue(multiArray: $0) })
         let clock = ContinuousClock()

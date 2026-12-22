@@ -112,14 +112,26 @@ public struct OfflineDiarizerConfig: Sendable {
         public var excludeOverlap: Bool
         public var minSegmentDurationSeconds: Double
         public var skipStrategy: EmbeddingSkipStrategy
-        /// Minimum share of segmentation frames that must remain active after overlap exclusion.
-        public var minimumActiveRatio: Float
+        /// Minimum fraction of a window's frames a local speaker must be active (after
+        /// overlap exclusion) to receive an embedding. Speakers below it get no embedding,
+        /// so their frames receive no cluster votes and are absorbed into another speaker.
+        /// Lower values give short interjections (e.g. a 1-2 s backchannel in a 10 s
+        /// window) an embedding, which is then assigned to the closest speaker cluster.
+        /// Clusters train only on embeddings with at least 20% clean speech (unless fewer
+        /// than two have it), so a speaker heard only in short interjections usually gets
+        /// no cluster of their own. Must be within [0, 1].
+        public var minActiveRatio: Float
+        public var minimumActiveRatio: Float {
+            get { minActiveRatio }
+            set { minActiveRatio = newValue }
+        }
 
         public static let community = Embedding(
             batchSize: 32,
             excludeOverlap: true,
             minSegmentDurationSeconds: 1.0,
-            skipStrategy: .none
+            skipStrategy: .none,
+            minActiveRatio: 0.2
         )
 
         public init(
@@ -127,13 +139,13 @@ public struct OfflineDiarizerConfig: Sendable {
             excludeOverlap: Bool,
             minSegmentDurationSeconds: Double,
             skipStrategy: EmbeddingSkipStrategy = .none,
-            minimumActiveRatio: Float = 0.2
+            minActiveRatio: Float = 0.2
         ) {
             self.batchSize = batchSize
             self.excludeOverlap = excludeOverlap
             self.minSegmentDurationSeconds = minSegmentDurationSeconds
             self.skipStrategy = skipStrategy
-            self.minimumActiveRatio = minimumActiveRatio
+            self.minActiveRatio = minActiveRatio
         }
     }
 
@@ -145,7 +157,10 @@ public struct OfflineDiarizerConfig: Sendable {
         /// merge more aggressively and yield fewer speakers**.
         public var threshold: Double
 
-        /// VBx warm-start parameters (Fa controls precision, Fb controls recall)
+        /// VBx warm-start parameters (Fa controls precision, Fb controls recall).
+        /// `community` uses Fa 0.1 rather than pyannote's 0.07: with the PLDA scale
+        /// applied once (#1251), 0.07 merged quiet speakers on real calls, while AMI
+        /// DER is the same at both (#1277).
         public var warmStartFa: Double
         public var warmStartFb: Double
 
@@ -176,7 +191,7 @@ public struct OfflineDiarizerConfig: Sendable {
 
         public static let community = Clustering(
             threshold: 0.6,
-            warmStartFa: 0.07,
+            warmStartFa: 0.1,
             warmStartFb: 0.8,
             minSpeakers: nil,
             maxSpeakers: nil,
@@ -408,6 +423,12 @@ public struct OfflineDiarizerConfig: Sendable {
             )
         }
 
+        guard embedding.minActiveRatio >= 0, embedding.minActiveRatio <= 1 else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "embedding.minActiveRatio (embedding.minimumActiveRatio) must be within [0, 1], got \(embedding.minActiveRatio)"
+            )
+        }
+
         guard segmentation.sampleRate > 0 else {
             throw OfflineDiarizationError.invalidConfiguration("sampleRate must be positive")
         }
@@ -449,12 +470,6 @@ public struct OfflineDiarizerConfig: Sendable {
         guard embedding.minSegmentDurationSeconds >= 0 else {
             throw OfflineDiarizationError.invalidConfiguration(
                 "embedding.minSegmentDuration must be >= 0"
-            )
-        }
-
-        guard embedding.minimumActiveRatio >= 0, embedding.minimumActiveRatio <= 1 else {
-            throw OfflineDiarizationError.invalidConfiguration(
-                "embedding.minimumActiveRatio must be within [0, 1], got \(embedding.minimumActiveRatio)"
             )
         }
 
@@ -543,6 +558,11 @@ public struct OfflineDiarizerConfig: Sendable {
         set { embedding.excludeOverlap = newValue }
     }
 
+    public var embeddingMinActiveRatio: Float {
+        get { embedding.minActiveRatio }
+        set { embedding.minActiveRatio = newValue }
+    }
+
     public var embeddingSkipStrategy: EmbeddingSkipStrategy {
         get { embedding.skipStrategy }
         set { embedding.skipStrategy = newValue }
@@ -609,7 +629,7 @@ struct SegmentationLogits: Sendable {
 
 /// Segmentation output aggregated across all processed windows.
 @available(macOS 13.0, iOS 16.0, *)
-public struct SegmentationOutput: Sendable {
+public struct SegmentationOutput: Sendable, Codable {
     public let logProbs: [[[Float]]]
     /// Soft speaker activity weights per chunk/frame/speaker (0.0...1.0 values).
     public let speakerWeights: [[[Float]]]
@@ -747,17 +767,53 @@ public struct VBxOutput: Sendable {
 }
 
 /// Intermediate representation of an embedding associated with its timeline.
+///
+/// Stored inside `DiarizationFeatures`: the coded property names are a stored
+/// format, so renaming one needs a `DiarizationFeatures.currentFormatVersion` bump.
 @available(macOS 13.0, iOS 16.0, *)
-struct TimedEmbedding: Sendable {
+struct TimedEmbedding: Sendable, Codable {
     let chunkIndex: Int
     let speakerIndex: Int
     let startFrame: Int
     let endFrame: Int
+    /// Extraction-time mask; not stored (clustering never reads it), so empty after decoding.
     let frameWeights: [Float]
     let startTime: Double
     let endTime: Double
     let embedding256: [Float]
     let rho128: [Double]
+
+    private enum CodingKeys: String, CodingKey {
+        case chunkIndex, speakerIndex, startFrame, endFrame, startTime, endTime, embedding256, rho128
+    }
+
+    init(
+        chunkIndex: Int, speakerIndex: Int, startFrame: Int, endFrame: Int, frameWeights: [Float],
+        startTime: Double, endTime: Double, embedding256: [Float], rho128: [Double]
+    ) {
+        self.chunkIndex = chunkIndex
+        self.speakerIndex = speakerIndex
+        self.startFrame = startFrame
+        self.endFrame = endFrame
+        self.frameWeights = frameWeights
+        self.startTime = startTime
+        self.endTime = endTime
+        self.embedding256 = embedding256
+        self.rho128 = rho128
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        chunkIndex = try container.decode(Int.self, forKey: .chunkIndex)
+        speakerIndex = try container.decode(Int.self, forKey: .speakerIndex)
+        startFrame = try container.decode(Int.self, forKey: .startFrame)
+        endFrame = try container.decode(Int.self, forKey: .endFrame)
+        frameWeights = []
+        startTime = try container.decode(Double.self, forKey: .startTime)
+        endTime = try container.decode(Double.self, forKey: .endTime)
+        embedding256 = try container.decode([Float].self, forKey: .embedding256)
+        rho128 = try container.decode([Double].self, forKey: .rho128)
+    }
 }
 
 // MARK: - Convenience Methods

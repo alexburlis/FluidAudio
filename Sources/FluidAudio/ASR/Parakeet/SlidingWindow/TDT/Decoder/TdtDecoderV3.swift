@@ -115,7 +115,8 @@ internal struct TdtDecoderV3: Sendable {
         vocabulary: [Int: String]? = nil,
         punctuationTokenIds: Set<Int>? = nil,
         emitTokensAfterGlobalFrame: Int? = nil,
-        initialTimeIndexOverride: Int? = nil
+        initialTimeIndexOverride: Int? = nil,
+        vocabularyTerms: [CustomVocabularyTerm] = []
     ) async throws -> TdtHypothesis {
         // Early exit for very short audio (< 160ms)
         guard encoderSequenceLength > 1 else {
@@ -128,7 +129,17 @@ internal struct TdtDecoderV3: Sendable {
         // Script-filtering consumes top-K; skip the extraction when the caller
         // didn't provide a language (default path), so v3 joint runs don't pay
         // for K-length array allocations they'll never use.
-        let needsTopK = language != nil
+        let vocabularyBias =
+            vocabularyTerms.isEmpty
+            ? nil : vocabulary.flatMap { NemotronVocabularyBias(terms: vocabularyTerms, tdtVocabulary: $0) }
+        let needsTopK = language != nil || vocabularyBias != nil
+        // A boosted token must still pass the language rules applied before the bias.
+        let biasAllows: (Int) -> Bool = { id in
+            guard let language, let vocabulary else { return true }
+            if Self.englishBlocklistApplies(to: language), Self.englishBlocklistIds.contains(id) { return false }
+            guard let text = vocabulary[id] else { return true }
+            return TokenLanguageFilter.matches(text, language: language)
+        }
 
         // Build a stride-aware view so we can access encoder frames without extra copies
         let encoderFrames = try EncoderFrameView(
@@ -193,6 +204,7 @@ internal struct TdtDecoderV3: Sendable {
         let tokenIdBacking = try MLMultiArray(shape: [1, 1, 1] as [NSNumber], dataType: .int32)
         let tokenProbBacking = try MLMultiArray(shape: [1, 1, 1] as [NSNumber], dataType: .float32)
         let durationBacking = try MLMultiArray(shape: [1, 1, 1] as [NSNumber], dataType: .int32)
+        let topKBackings = try TdtModelInference.topKOutputBackings(for: jointModel)
 
         // Initialize decoder LSTM state for a fresh utterance
         // This ensures clean state when starting transcription
@@ -274,6 +286,7 @@ internal struct TdtDecoderV3: Sendable {
                 tokenIdBacking: tokenIdBacking,
                 tokenProbBacking: tokenProbBacking,
                 durationBacking: durationBacking,
+                topKBackings: topKBackings,
                 needsTopK: needsTopK
             )
 
@@ -299,11 +312,16 @@ internal struct TdtDecoderV3: Sendable {
                     label: &label, score: &score,
                     topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
             }
+            let biasReplacedBlank = Self.applyVocabularyBias(
+                vocabularyBias, label: &label, score: &score, decision: decision, blankId: blankId,
+                allowed: biasAllows)
 
             // Map duration bin to actual frame count
             // durationBins typically = [0,1,2,3,4] meaning skip 0-4 frames
             var duration = try TdtDurationMapping.mapDurationBin(
                 decision.durationBin, durationBins: config.tdtConfig.durationBins)
+            // A blank's skip would jump over the rest of the boosted word.
+            if biasReplacedBlank { duration = min(duration, 1) }
             var blankMask = (label == blankId)  // Is this a blank (silence) token?
 
             let currentTimeIndex = timeIndices
@@ -364,6 +382,7 @@ internal struct TdtDecoderV3: Sendable {
                     tokenIdBacking: tokenIdBacking,
                     tokenProbBacking: tokenProbBacking,
                     durationBacking: durationBacking,
+                    topKBackings: topKBackings,
                     needsTopK: needsTopK
                 )
 
@@ -387,9 +406,13 @@ internal struct TdtDecoderV3: Sendable {
                         label: &label, score: &score,
                         topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
                 }
+                let innerBiasReplacedBlank = Self.applyVocabularyBias(
+                    vocabularyBias, label: &label, score: &score, decision: innerDecision, blankId: blankId,
+                    allowed: biasAllows)
 
                 duration = try TdtDurationMapping.mapDurationBin(
                     innerDecision.durationBin, durationBins: config.tdtConfig.durationBins)
+                if innerBiasReplacedBlank { duration = min(duration, 1) }
 
                 blankMask = (label == blankId)
 
@@ -414,6 +437,7 @@ internal struct TdtDecoderV3: Sendable {
                 if tokensProcessedThisChunk > config.tdtConfig.maxTokensPerChunk {
                     break
                 }
+                vocabularyBias?.observe(label)
 
                 let emissionTimestamp = timeIndicesCurrentLabels + globalFrameOffset
                 if Self.shouldEmitToken(
@@ -534,11 +558,19 @@ internal struct TdtDecoderV3: Sendable {
                     tokenIdBacking: tokenIdBacking,
                     tokenProbBacking: tokenProbBacking,
                     durationBacking: durationBacking,
+                    topKBackings: topKBackings,
                     needsTopK: needsTopK
                 )
 
-                let token = decision.token
-                let score = TdtDurationMapping.clampProbability(decision.probability)
+                var token = decision.token
+                var score = TdtDurationMapping.clampProbability(decision.probability)
+                // The flush only steers pending tokens; turning a trailing blank into a term
+                // start would add words the audio may not contain.
+                if token != config.tdtConfig.blankId {
+                    _ = Self.applyVocabularyBias(
+                        vocabularyBias, label: &token, score: &score, decision: decision,
+                        blankId: config.tdtConfig.blankId, allowed: biasAllows)
+                }
 
                 // Also get duration for proper timestamp calculation
                 let duration = try TdtDurationMapping.mapDurationBin(
@@ -578,6 +610,7 @@ internal struct TdtDecoderV3: Sendable {
                         hypothesis.suppressedTimestamps.append(finalTimestamp)
                     }
                     hypothesis.lastToken = token
+                    vocabularyBias?.observe(token)
 
                     // Update decoder state
                     let step = try modelInference.runDecoder(
@@ -661,6 +694,28 @@ internal struct TdtDecoderV3: Sendable {
     /// non-English Latin language corrupts clean speech (#840).
     static func englishBlocklistApplies(to language: Language?) -> Bool {
         language == .french
+    }
+
+    /// Replace `label`/`score` with the best top-K candidate after the custom-vocabulary
+    /// bonus (see `NemotronVocabularyBias.pick`).
+    ///
+    /// - Returns: `true` when a blank was replaced by a token.
+    private static func applyVocabularyBias(
+        _ bias: NemotronVocabularyBias?,
+        label: inout Int,
+        score: inout Float,
+        decision: TdtJointDecision,
+        blankId: Int,
+        allowed: (Int) -> Bool
+    ) -> Bool {
+        guard let bias, let ids = decision.topKIds, let logits = decision.topKLogits,
+            let picked = bias.pick(
+                label: label, topKIds: ids, topKLogits: logits, blankId: blankId, allowed: allowed)
+        else { return false }
+        let replacedBlank = label == blankId
+        label = picked.token
+        score = TdtDurationMapping.clampProbability(picked.probability)
+        return replacedBlank
     }
 
     /// When the target language is French and the winning token is in the

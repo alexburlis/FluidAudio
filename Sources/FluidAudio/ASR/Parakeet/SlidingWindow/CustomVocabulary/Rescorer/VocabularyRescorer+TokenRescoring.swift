@@ -999,6 +999,8 @@ extension VocabularyRescorer {
                     multiWordForms.map {
                         $0.normalized.split { $0 == " " || $0 == "-" }.count
                     })
+                // A function word the term itself spells ("The Witcher 3") is not held against a span.
+                let formWords = Set(multiWordForms.flatMap { $0.normalized.split(separator: " ").map(String.init) })
 
                 for spanLength in minSpan...maxSpan {
                     guard spanLength <= wordTimings.count else { break }
@@ -1051,7 +1053,17 @@ extension VocabularyRescorer {
                             minSimilarity: termMinSimilarity,
                             spanLength: max(2, spanLength)
                         )
-                        if bestSimilarity < minSimilarityForSpan { continue }
+                        // The stopword rules the single-word and word-centric paths apply: a span
+                        // with a function word ("of lime") must spell a form closely (#1151).
+                        let (shouldSkipStopword, stopwordSimilarity) = checkStopwordRules(
+                            normalizedWord: normalizedWords[startIdx],
+                            spanLength: spanLength,
+                            spanWords: spanIndices.map { normalizedWords[$0] }.filter { !formWords.contains($0) },
+                            vocabTerm: vocabTerm,
+                            termForms: normalizedCurrentSet,
+                            currentSimilarity: minSimilarityForSpan
+                        )
+                        if shouldSkipStopword || bestSimilarity < stopwordSimilarity { continue }
 
                         if Self.isLookalikeSpan(
                             spanWords: spanWords.map(Self.normalizeForSimilarity),
@@ -1376,6 +1388,13 @@ extension VocabularyRescorer {
     /// borderline acoustic matches.
     private static let spotterRescueMinScore: Float = -10.0
 
+    /// Per-token score a detection needs to anchor a rescue: the floor at which the session lists a term as
+    /// detected (`VocabularyBoostingSession.Thresholds.defaultDetectionMinScore`). The spotter relaxes
+    /// `spotterRescueMinScore` for longer terms; this floor is flat. Weaker hits are partial matches on
+    /// other words: in the `solanki` fixture the spoken name also matched both neighbouring names at -7.0,
+    /// and all three became `Solanki`.
+    private static let spotterRescueAnchorMinScore = VocabularyBoostingSession.Thresholds.defaultDetectionMinScore
+
     /// Collect candidate replacements grounded in CTC-keyword-spotter
     /// detections rather than in TDT string similarity.
     ///
@@ -1408,7 +1427,9 @@ extension VocabularyRescorer {
         // Sort detections by score descending — the highest-confidence
         // acoustic detection for each (term, time-window) pair gets to
         // race for the span first.
-        let detections = result.detections.sorted { $0.score > $1.score }
+        let detections = result.detections
+            .filter { $0.score >= Self.spotterRescueAnchorMinScore }
+            .sorted { $0.score > $1.score }
         var seenSpans = Set<String>()  // dedupe by termLower:firstIdx:spanLength
 
         for detection in detections {

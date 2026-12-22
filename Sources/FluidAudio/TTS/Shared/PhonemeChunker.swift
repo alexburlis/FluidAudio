@@ -52,34 +52,57 @@ enum PhonemeChunker {
             .map { String(characters[$0]) }
     }
 
+    /// Split `phonemes` into chunks of at most `maxScalars` Unicode scalars
+    /// each, without ever separating a base character from its combining
+    /// marks: the budget is counted in scalars (what vocabularies that encode
+    /// combining marks as their own symbol consume), but splits fall between
+    /// `Character`s. A single `Character` wider than the budget is emitted as
+    /// its own chunk for the caller to reject (#1227).
+    static func chunkByUnicodeScalars(
+        _ phonemes: String,
+        maxScalars: Int,
+        boundaryPunctuation: Set<Character> = defaultBoundaryPunctuation
+    ) -> [String] {
+        let characters = Array(phonemes)
+        return chunkRanges(
+            characters, maxLength: maxScalars, boundaryPunctuation: boundaryPunctuation,
+            weight: { $0.unicodeScalars.count }
+        ).map { String(characters[$0]) }
+    }
+
     /// ``chunk(_:maxLength:boundaryPunctuation:countsUnicodeScalars:)`` as
     /// ranges into `characters`, so callers can map positions from the full
-    /// string into each chunk.
+    /// string into each chunk. `weight` is how much of `maxLength` each
+    /// character consumes (1 by default; a scalar count for
+    /// ``chunkByUnicodeScalars(_:maxScalars:boundaryPunctuation:)``).
     static func chunkRanges(
         _ characters: [Character],
         maxLength: Int,
-        boundaryPunctuation: Set<Character> = defaultBoundaryPunctuation
+        boundaryPunctuation: Set<Character> = defaultBoundaryPunctuation,
+        weight: ((Character) -> Int)? = nil
     ) -> [Range<Int>] {
         precondition(maxLength > 0, "maxLength must be positive")
 
         let count = characters.count
         var ranges: [Range<Int>] = []
 
-        // Chunks are trimmed like `trimmingCharacters(in: .whitespacesAndNewlines)`,
-        // which also strips U+200B.
-        func isTrimmed(_ character: Character) -> Bool {
-            character.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
-        }
         func appendChunk(_ range: Range<Int>) {
-            var lower = range.lowerBound
-            var upper = range.upperBound
-            while lower < upper, isTrimmed(characters[lower]) { lower += 1 }
-            while upper > lower, isTrimmed(characters[upper - 1]) { upper -= 1 }
-            if lower < upper { ranges.append(lower..<upper) }
+            if let trimmed = trimmed(range, in: characters) { ranges.append(trimmed) }
         }
 
+        // Prefix sums of the weights, so a window's cost is one subtraction.
+        var prefix = [Int](repeating: 0, count: count + 1)
+        if let weight {
+            for (index, character) in characters.enumerated() {
+                prefix[index + 1] = prefix[index] + max(1, weight(character))
+            }
+        } else {
+            for index in 0..<count { prefix[index + 1] = index + 1 }
+        }
+        func cost(_ range: Range<Int>) -> Int { prefix[range.upperBound] - prefix[range.lowerBound] }
+
         // Fast path: already within the cap (the common case).
-        if count <= maxLength {
+        if cost(0..<count) <= maxLength {
             appendChunk(0..<count)
             return ranges
         }
@@ -93,8 +116,12 @@ enum PhonemeChunker {
         // Skip any leading whitespace so the first window is fully usable.
         while start < count, characters[start].isWhitespace { start += 1 }
 
-        while count - start > maxLength {
-            let windowEnd = start + maxLength  // exclusive upper bound
+        while cost(start..<count) > maxLength {
+            // Exclusive upper bound of the widest window that fits the budget;
+            // a lone over-budget character still advances by one.
+            var windowEnd = start
+            while windowEnd < count, cost(start..<(windowEnd + 1)) <= maxLength { windowEnd += 1 }
+            if windowEnd == start { windowEnd = start + 1 }
 
             // Latest boundary in [start, windowEnd): break right after it.
             var breakAt = -1
@@ -119,6 +146,26 @@ enum PhonemeChunker {
             appendChunk(start..<count)
         }
         return ranges
+    }
+
+    /// `range` without its leading and trailing trimmed characters
+    /// (``isTrimmed(_:)``); `nil` when nothing is left.
+    static func trimmed(_ range: Range<Int>, in characters: [Character]) -> Range<Int>? {
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        while lower < upper, isTrimmed(characters[lower]) { lower += 1 }
+        while upper > lower, isTrimmed(characters[upper - 1]) { upper -= 1 }
+        return lower < upper ? lower..<upper : nil
+    }
+
+    /// Chunks are trimmed like `trimmingCharacters(in: .whitespacesAndNewlines)`,
+    /// which also strips U+200B. A closure, not the method reference
+    /// `allSatisfy(CharacterSet.whitespacesAndNewlines.contains)`: Swift 6.4 `-O`
+    /// inverts that reference once the module holds a second one, and release
+    /// builds then trimmed the first and last word of every chunk.
+    static func isTrimmed(_ character: Character) -> Bool {
+        let trimmedScalars = CharacterSet.whitespacesAndNewlines
+        return character.unicodeScalars.allSatisfy { trimmedScalars.contains($0) }
     }
 }
 #endif

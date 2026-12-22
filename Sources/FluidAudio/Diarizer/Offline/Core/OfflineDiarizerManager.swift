@@ -346,8 +346,11 @@ public final class OfflineDiarizerManager {
 
         return PreparedDiarization(
             audioSource: audioSource,
-            segmentation: segmentation,
-            timedEmbeddings: timedEmbeddings,
+            features: DiarizationFeatures(
+                configurationKey: DiarizationFeatures.configurationKey(for: config),
+                segmentation: segmentation,
+                timedEmbeddings: timedEmbeddings
+            ),
             audioLoadingSeconds: audioLoadingSeconds,
             segmentationSeconds: segmentationTime,
             embeddingExtractionSeconds: embeddingTime,
@@ -355,13 +358,99 @@ public final class OfflineDiarizerManager {
         )
     }
 
+    /// Segmentation and embeddings for a single window of audio, at most
+    /// `config.samplesPerWindow` samples, placed at time zero.
+    ///
+    /// For callers that diarize as audio arrives: prepare each window once, keep the
+    /// features (they are `Codable`), join them with
+    /// ``DiarizationFeatures/concatenating(_:startTimes:)`` and cluster with
+    /// ``PreparedDiarization/init(features:audioSource:)``.
+    ///
+    /// Unlike `prepare(audio:)` on the same samples, it runs the segmentation model once
+    /// rather than once per step, and a window shorter than the model's input keeps no
+    /// speech in the padding past its end. Reconstruction still counts those padded
+    /// frames when it averages speakers over time, so once later audio covers a short
+    /// window's padding, prepare that window again with the longer audio. It also
+    /// skips the zero-input warmup
+    /// predictions, which would otherwise run on every call; use `prepareModels()` to
+    /// prewarm explicitly.
+    public func prepareWindow(audio: [Float]) async throws -> DiarizationFeatures {
+        try Task.checkCancellation()
+        try config.validate()
+        if models == nil {
+            try await prepareModels()
+        }
+        guard let models else {
+            throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+        guard !audio.isEmpty, audio.count <= config.samplesPerWindow else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "prepareWindow expects 1...\(config.samplesPerWindow) samples, got \(audio.count)")
+        }
+
+        let source = ArrayAudioSampleSource(samples: audio)
+        if config.useSpeechComponentEmbeddings {
+            let prepared = try await OfflineSpeechComponentExtractor.prepare(
+                audioSource: source, audioLoadingSeconds: 0, models: models, config: config, progressCallback: nil)
+            return prepared.features
+        }
+        let raw = try await OfflineSegmentationProcessor().process(
+            audioSource: source,
+            segmentationModel: models.segmentationModel,
+            config: config,
+            windowStarts: [0],
+            warmUp: false
+        )
+
+        // The model always sees a full window; clear frames that lie in its zero padding.
+        let audioSeconds = Double(audio.count) / Double(config.segmentation.sampleRate)
+        let weights = raw.speakerWeights.map { frames in
+            frames.enumerated().map { index, frame in
+                Double(index + 1) * raw.frameDuration > audioSeconds
+                    ? [Float](repeating: 0, count: frame.count) : frame
+            }
+        }
+        let segmentation = SegmentationOutput(
+            logProbs: raw.logProbs,
+            speakerWeights: weights,
+            numChunks: raw.numChunks,
+            numFrames: raw.numFrames,
+            numSpeakers: raw.numSpeakers,
+            chunkOffsets: raw.chunkOffsets,
+            frameDuration: raw.frameDuration
+        )
+
+        let extractor = try OfflineEmbeddingExtractor(
+            fbankModel: models.fbankModel,
+            embeddingModel: models.embeddingModel,
+            pldaTransform: PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi, warmUp: false),
+            config: config,
+            warmUp: false
+        )
+        let embeddings = try await extractor.extractEmbeddings(audio: audio, segmentation: segmentation)
+        try Task.checkCancellation()
+
+        let features = DiarizationFeatures(
+            configurationKey: DiarizationFeatures.configurationKey(for: config),
+            segmentation: segmentation,
+            timedEmbeddings: embeddings
+        )
+        try features.validate()
+        return features
+    }
+
     /// Clusters and reconstructs a prepared diarization without repeating model inference.
     ///
     /// The receiving instance supplies its models and configuration, and must already be
-    /// initialized. Reusing a prepared value is supported.
+    /// initialized. Reusing a prepared value is supported. Throws if the features were
+    /// prepared with different feature settings (see `DiarizationFeatures.configurationKey`).
     public func cluster(_ prepared: PreparedDiarization) throws -> DiarizationResult {
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+        guard prepared.features.configurationKey == DiarizationFeatures.configurationKey(for: config) else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "Diarization features were prepared with different settings")
         }
 
         let clusterPhaseStart = Date()
@@ -379,15 +468,19 @@ public final class OfflineDiarizerManager {
         let rhoFeatures = timedEmbeddings.map { $0.rho128 }
 
         let clusteringStart = Date()
+        let componentTraining =
+            config.useSpeechComponentEmbeddings
+            ? try prepared.features.speechComponentTraining(minimumActiveRatio: config.embedding.minActiveRatio) : nil
         let trainingIndices =
-            prepared.componentTraining?.indices
-            ?? selectTrainingEmbeddings(timedEmbeddings: timedEmbeddings)
+            componentTraining?.indices
+            ?? Self.selectTrainingEmbeddings(
+                timedEmbeddings: timedEmbeddings, segmentation: segmentation)
 
         let trainingEmbeddings = trainingIndices.map { embeddingFeatures[$0] }
         let trainingRho = trainingIndices.map { rhoFeatures[$0] }
 
         logger.debug(
-            "Clustering will use \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (NaN filtered)"
+            "Clustering will train on \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (finite, clean speech)"
         )
 
         let initialClusters: [Int]
@@ -440,7 +533,7 @@ public final class OfflineDiarizerManager {
             embeddingFeatures: embeddingFeatures,
             initialClusters: initialClusters,
             chunkIndices: timedEmbeddings.map(\.chunkIndex),
-            componentTraining: prepared.componentTraining
+            componentTraining: componentTraining
         )
 
         let chunkAssignments = buildChunkAssignments(
@@ -695,26 +788,49 @@ public final class OfflineDiarizerManager {
         )
     }
 
-    private func selectTrainingEmbeddings(
-        timedEmbeddings: [TimedEmbedding]
+    /// pyannote's `min_active_ratio`: the share of a segmentation window a local
+    /// speaker must occupy alone for their embedding to train the clusters.
+    static let minimumCleanFrameRatio = 0.2
+
+    /// Chooses the embeddings that train AHC and VBx, as pyannote's
+    /// `BaseClustering.filter_embeddings` does: finite, and with the local speaker
+    /// active alone in at least `minimumCleanFrameRatio` of the window's frames.
+    /// Short or overlapped embeddings are still assigned to a cluster afterwards;
+    /// they just don't shape the centroids.
+    ///
+    /// If fewer than two pass (a clip too short or overlapped for clean
+    /// windows), falls back to every finite embedding (then every embedding),
+    /// as before, rather than training on one embedding and forcing one speaker.
+    static func selectTrainingEmbeddings(
+        timedEmbeddings: [TimedEmbedding],
+        segmentation: SegmentationOutput
     ) -> [Int] {
+        var finite: [Int] = []
         var selected: [Int] = []
+        finite.reserveCapacity(timedEmbeddings.count)
         selected.reserveCapacity(timedEmbeddings.count)
 
         for (index, embedding) in timedEmbeddings.enumerated() {
-            let hasNaN = embedding.embedding256.contains { $0.isNaN || $0.isInfinite }
-            if hasNaN {
-                continue
+            guard embedding.embedding256.allSatisfy(\.isFinite) else { continue }
+            finite.append(index)
+
+            guard segmentation.speakerWeights.indices.contains(embedding.chunkIndex) else { continue }
+            let frames = segmentation.speakerWeights[embedding.chunkIndex]
+            guard !frames.isEmpty else { continue }
+            var cleanFrames = 0
+            for frame in frames where frame.indices.contains(embedding.speakerIndex) {
+                // Segmentation weights are binary here (1 for each winning speaker).
+                guard frame[embedding.speakerIndex] > 0.5 else { continue }
+                if frame.lazy.filter({ $0 > 0.5 }).count == 1 { cleanFrames += 1 }
             }
-
-            selected.append(index)
+            if Double(cleanFrames) >= minimumCleanFrameRatio * Double(frames.count) {
+                selected.append(index)
+            }
         }
 
-        if selected.isEmpty {
-            return Array(timedEmbeddings.indices)
-        }
-
-        return selected
+        if selected.count >= 2 { return selected }
+        if !finite.isEmpty { return finite }
+        return Array(timedEmbeddings.indices)
     }
 
     /// Turns a VBx output into per-embedding cluster assignments.

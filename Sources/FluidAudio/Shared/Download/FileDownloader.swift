@@ -261,7 +261,8 @@ enum FileDownloader {
             try ModelCache.createDirectoryRobustly(at: parentDir, within: rootDirectory)
         } else {
             if let rootDirectory {
-                try ModelCache.verifyContainment(of: parentDir, inside: rootDirectory, allowEqual: true, label: file.path)
+                try ModelCache.verifyContainment(
+                    of: parentDir, inside: rootDirectory, allowEqual: true, label: file.path)
             }
             try FileManager.default.createDirectory(
                 at: parentDir, withIntermediateDirectories: true)
@@ -415,6 +416,10 @@ enum FileDownloader {
     /// - Parameters:
     ///   - resumeOffset: Byte count a 206 appends after; also the base for
     ///     progress callbacks so resumed progress never dips.
+    ///   - maxBytes: The most bytes the file may hold, `resumeOffset`
+    ///     included (`DownloadConfig.transferLimit`). A response announcing
+    ///     more, or a body that passes it, stops the transfer with
+    ///     `DownloadError.sizeLimitExceeded`. `nil` sets no limit.
     ///   - configuration: Session configuration override for tests.
     ///   - onProgress: `(totalBytesWritten, totalBytesExpected)`, both
     ///     including `resumeOffset`. Delegate-driven byte progress (#756).
@@ -429,6 +434,7 @@ enum FileDownloader {
         path: String = "",
         minStallBytes: Int64 = 0,
         stallWindow: TimeInterval = 0,
+        maxBytes: Int64? = nil,
         configuration: URLSessionConfiguration? = nil,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil,
         onResponse: (@Sendable (HTTPURLResponse) -> Void)? = nil,
@@ -440,6 +446,7 @@ enum FileDownloader {
             path: path,
             minStallBytes: minStallBytes,
             stallWindow: stallWindow,
+            maxBytes: maxBytes,
             onProgress: onProgress,
             onResponse: onResponse,
             validateResponse: validateResponse
@@ -610,6 +617,9 @@ enum FileDownloader {
         let partialURL = partialFileURL ?? defaultPartialURL
         let validatorURL = resumeValidatorURL(for: partialURL)
 
+        if let cap = config.transferLimit(listedSize: expectedSize), expectedSize > cap {
+            throw DownloadError.sizeLimitExceeded(path: path, reason: "listed size exceeds the transfer limit")
+        }
         if expectedSize >= parallelRanges.threshold, fileSize(at: partialURL) == 0 {
             do {
                 return try await downloadInParallelRanges(
@@ -690,29 +700,37 @@ enum FileDownloader {
                 validateResponse = nil
             }
 
-            let httpResponse = try await streamDownload(
-                request: attemptRequest,
-                to: partialURL,
-                resumeOffset: requestedOffset,
-                path: path,
-                minStallBytes: config.minStallBytes,
-                stallWindow: config.stallWindow,
-                configuration: configuration,
-                onProgress: onProgress,
-                onResponse: { response in
-                    // Persist the validator as soon as the fresh body starts, so
-                    // a drop mid-body still leaves it for the next attempt. A 206
-                    // keeps the validator of the response it is extending.
-                    guard response.statusCode != 206, (200..<300).contains(response.statusCode)
-                    else { return }
-                    if let validator = resumeValidator(from: response) {
-                        try? validator.write(to: validatorURL, atomically: true, encoding: .utf8)
-                    } else {
-                        try? FileManager.default.removeItem(at: validatorURL)
-                    }
-                },
-                validateResponse: validateResponse
-            )
+            let httpResponse: HTTPURLResponse
+            do {
+                httpResponse = try await streamDownload(
+                    request: attemptRequest,
+                    to: partialURL,
+                    resumeOffset: requestedOffset,
+                    path: path,
+                    minStallBytes: config.minStallBytes,
+                    stallWindow: config.stallWindow,
+                    maxBytes: config.transferLimit(listedSize: expectedSize),
+                    configuration: configuration,
+                    onProgress: onProgress,
+                    onResponse: { response in
+                        // Persist the validator as soon as the fresh body starts, so
+                        // a drop mid-body still leaves it for the next attempt. A 206
+                        // keeps the validator of the response it is extending.
+                        guard response.statusCode != 206, (200..<300).contains(response.statusCode)
+                        else { return }
+                        if let validator = resumeValidator(from: response) {
+                            try? validator.write(to: validatorURL, atomically: true, encoding: .utf8)
+                        } else {
+                            try? FileManager.default.removeItem(at: validatorURL)
+                        }
+                    },
+                    validateResponse: validateResponse
+                )
+            } catch DownloadError.sizeLimitExceeded(let path, let reason) {
+                // Nothing of a refused file stays behind to resume from.
+                clearPartialDownload(partialURL)
+                throw DownloadError.sizeLimitExceeded(path: path, reason: reason)
+            }
 
             try HFClient.checkRateLimitForRetry(httpResponse, context: "downloading \(path)")
 
@@ -847,6 +865,10 @@ enum FileDownloader {
             let ordered = failures.sorted { $0.index < $1.index }
             let selected = ordered.first { !RetryPolicy.isCancellation($0.error) } ?? ordered[0]
             let error = selected.error
+            if case DownloadError.sizeLimitExceeded = error {
+                clearPartialDownload(partialURL)
+                throw error
+            }
             if !(error is ParallelRangeError) {
                 persistParallelRangePrefix(
                     ranges: ranges,
@@ -967,6 +989,7 @@ enum FileDownloader {
                 path: "\(path)#range-\(range.index)",
                 minStallBytes: config.minStallBytes,
                 stallWindow: config.stallWindow,
+                maxBytes: Int64(range.byteCount),
                 configuration: configuration,
                 onProgress: { bytesWritten, _ in
                     progressState.record(range: range, bytesWritten: bytesWritten)
@@ -1141,6 +1164,8 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
     private let path: String
     private let minStallBytes: Int64
     private let stallWindow: TimeInterval
+    /// The most bytes the file may hold (`FileDownloader.streamDownload`).
+    private let maxBytes: Int64?
     private let onProgress: (@Sendable (Int64, Int64) -> Void)?
     private let onResponse: (@Sendable (HTTPURLResponse) -> Void)?
     private let validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)?
@@ -1154,6 +1179,7 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         path: String,
         minStallBytes: Int64,
         stallWindow: TimeInterval,
+        maxBytes: Int64?,
         onProgress: (@Sendable (Int64, Int64) -> Void)?,
         onResponse: (@Sendable (HTTPURLResponse) -> Void)?,
         validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)?
@@ -1163,9 +1189,14 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         self.path = path
         self.minStallBytes = minStallBytes
         self.stallWindow = stallWindow
+        self.maxBytes = maxBytes
         self.onProgress = onProgress
         self.onResponse = onResponse
         self.validateResponse = validateResponse
+    }
+
+    private func overLimit(_ what: String, _ limit: Int64) -> DownloadError {
+        .sizeLimitExceeded(path: path, reason: "\(what), over the \(limit)-byte limit for this file")
     }
 
     /// Register the continuation and task before the task starts, and arm the
@@ -1307,6 +1338,26 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         // discarded so a 503 page can never overwrite resumable bytes.
         if (200..<300).contains(http.statusCode) {
             let appending = http.statusCode == 206
+            let base = appending ? resumeOffset : 0
+            // Content-Range carries the full object size on a 206; a plain
+            // 200 reports the full size via expectedContentLength.
+            let expectedTotal: Int64
+            if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+                let totalPart = contentRange.split(separator: "/").last,
+                let total = Int64(totalPart)
+            {
+                expectedTotal = total
+            } else if http.expectedContentLength >= 0 {
+                expectedTotal = base + http.expectedContentLength
+            } else {
+                expectedTotal = -1
+            }
+            // A body announced as larger than the limit is refused before a byte is written.
+            if let maxBytes, (appending && resumeOffset == 0 ? http.expectedContentLength : expectedTotal) > maxBytes {
+                recordWriteError(overLimit("the response announced \(expectedTotal) bytes", maxBytes))
+                completionHandler(.cancel)
+                return
+            }
             do {
                 if !FileManager.default.fileExists(atPath: destination.path) {
                     guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
@@ -1319,20 +1370,6 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
                 } else {
                     try handle.truncate(atOffset: 0)
                 }
-                let base = appending ? resumeOffset : 0
-                // Content-Range carries the full object size on a 206; a plain
-                // 200 reports the full size via expectedContentLength.
-                let expectedTotal: Int64?
-                if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-                    let totalPart = contentRange.split(separator: "/").last,
-                    let total = Int64(totalPart)
-                {
-                    expectedTotal = total
-                } else if http.expectedContentLength >= 0 {
-                    expectedTotal = base + http.expectedContentLength
-                } else {
-                    expectedTotal = nil
-                }
                 let expectedReceivedBytes: Int64? =
                     http.expectedContentLength >= 0 ? base + http.expectedContentLength : nil
                 phase.withLockUnchecked { current in
@@ -1341,7 +1378,9 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
                         return
                     }
                     transfer.body = .writing(
-                        FileSink(handle: handle, bytesWritten: base, expectedTotal: expectedTotal))
+                        FileSink(
+                            handle: handle, bytesWritten: base, expectedTotal: expectedTotal >= 0 ? expectedTotal : nil)
+                    )
                     transfer.receivedBytes = base
                     transfer.bytesAtWindowStart = base
                     transfer.expectedReceivedBytes = expectedReceivedBytes
@@ -1371,7 +1410,12 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
                 return .none
             }
             do {
-                transfer.receivedBytes += Int64(data.count)
+                let (received, overflow) = transfer.receivedBytes.addingReportingOverflow(Int64(data.count))
+                guard !overflow else { throw overLimit("received byte count overflow", maxBytes ?? .max) }
+                if let maxBytes, received > maxBytes {
+                    throw overLimit("\(received) bytes arrived", maxBytes)
+                }
+                transfer.receivedBytes = received
                 let progress = try sink.appendAndFlushIfNeeded(data, bufferLimit: Self.writeBufferSize)
                 transfer.body = .writing(sink)
                 current = .active(transfer)

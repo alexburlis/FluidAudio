@@ -19,7 +19,7 @@ public actor AsrManager {
     /// The AsrModels instance if initialized with models
     internal var asrModels: AsrModels?
 
-    internal let progressEmitter = ProgressEmitter()
+    private let progressEmitter = ProgressEmitter()
 
     /// Number of decoder layers for the current model.
     /// Returns 2 if models not loaded (v2/v3 default, tdtCtc110m uses 1).
@@ -83,7 +83,7 @@ public actor AsrManager {
         _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
     ) async throws -> Int? {
         guard isAvailable, let models = asrModels else { throw ASRError.notInitialized }
-        guard samples.count > ASRConstants.maxModelSamples, models.version.isV3Family,
+        guard customVocabularyTerms.isEmpty, samples.count > ASRConstants.maxModelSamples, models.version.isV3Family,
             !melChunkContext, !dualDecodeArbitration
         else { return nil }
         try Task.checkCancellation()
@@ -109,6 +109,41 @@ public actor AsrManager {
     internal var vocabulary: [Int: String] = [:]
     /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
     internal var punctuationTokenIds: Set<Int> = Set(ASRConstants.punctuationTokens)
+    /// Decode-time custom vocabulary (v3-family models), see `setCustomVocabulary`.
+    internal var customVocabularyTerms: [CustomVocabularyTerm] = []
+
+    /// Configure decode-time hotword biasing for v3-family models (`NemotronVocabularyBias`
+    /// on the TDT joint's top-K logits). Needs no CTC model, so non-English terms work.
+    /// Pass an empty list to disable. Other model versions ignore it.
+    ///
+    /// `weight` is a per-token log-prob bonus; most terms should omit it
+    /// (default `NemotronVocabularyBias.defaultBoost`). Set it before transcribing, not during:
+    /// the match state restarts with every window.
+    public func setCustomVocabulary(_ terms: [CustomVocabularyTerm]) {
+        customVocabularyTerms = terms
+        if !terms.isEmpty, !terms.contains(where: NemotronVocabularyBias.isUsable) {
+            logger.warning("Custom vocabulary has no usable term (min. 3 letters, positive weight); biasing is off.")
+        }
+        warnIfVocabularyUnsupported()
+    }
+
+    /// Share the loaded models, but keep the recording's terms off the shared manager.
+    public func forRecording(vocabulary terms: [CustomVocabularyTerm]) async throws -> AsrManager {
+        guard !terms.isEmpty else { return self }
+        guard let clone = makeWorkerClone() else { throw ASRError.notInitialized }
+        await clone.setCustomVocabulary(terms)
+        return clone
+    }
+
+    /// Worker clones take the vocabulary without repeating the warnings.
+    internal func adoptCustomVocabulary(_ terms: [CustomVocabularyTerm]) {
+        customVocabularyTerms = terms
+    }
+
+    private func warnIfVocabularyUnsupported() {
+        guard !customVocabularyTerms.isEmpty, let version = asrModels?.version, !version.isV3Family else { return }
+        logger.warning("Custom vocabulary needs a v3-family model; \(version) ignores it.")
+    }
     #if DEBUG
     // Test-only setter
     internal func setVocabularyForTesting(_ vocab: [Int: String]) {
@@ -150,11 +185,6 @@ public actor AsrManager {
                     ], .float32
                 ),
             ])
-        }
-
-        let emitter = progressEmitter
-        Task {
-            await emitter.ensureSession()
         }
     }
 
@@ -199,8 +229,9 @@ public actor AsrManager {
         (encoderModel ?? preprocessorModel).map(ObjectIdentifier.init)
     }
 
-    /// Returns the current transcription progress stream for offline long audio (>240,000 samples / ~15s).
-    /// Only one session is supported at a time.
+    /// Subscribe before transcribing to receive completion or the transcription error.
+    /// Recordings longer than a model window also report intermediate progress.
+    /// One call owns the stream at a time. Overlapping calls transcribe without publishing progress.
     public var transcriptionProgressStream: AsyncThrowingStream<Double, Error> {
         get async {
             await progressEmitter.ensureSession()
@@ -226,6 +257,7 @@ public actor AsrManager {
         logger.info("Loading AsrManager with provided models")
 
         self.asrModels = models
+        warnIfVocabularyUnsupported()
         self.preprocessorModel = models.preprocessor
         self.encoderModel = models.encoder
         self.encoderLadder = models.encoderLadder
@@ -403,7 +435,8 @@ public actor AsrManager {
                 vocabulary: vocabulary,
                 punctuationTokenIds: punctuationTokenIds,
                 emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
-                initialTimeIndexOverride: initialTimeIndexOverride
+                initialTimeIndexOverride: initialTimeIndexOverride,
+                vocabularyTerms: customVocabularyTerms
             )
         case .tdtJa:
             // The Japanese model outputs Kanji / Hiragana / Katakana, none of
@@ -452,8 +485,11 @@ public actor AsrManager {
         decoderState: inout TdtDecoderState,
         language: Language? = nil
     ) async throws -> ASRResult {
-        let audioFloatArray = try audioConverter.resampleBuffer(audioBuffer)
-        return try await transcribe(audioFloatArray, decoderState: &decoderState, language: language)
+        try await withTranscriptionProgress { emitter in
+            let samples = try audioConverter.resampleBuffer(audioBuffer)
+            return try await transcribeWithState(
+                samples, decoderState: &decoderState, language: language, emitter: emitter)
+        }
     }
 
     /// Transcribe audio from a file URL.
@@ -474,21 +510,23 @@ public actor AsrManager {
     public func transcribe(
         _ url: URL, decoderState: inout TdtDecoderState, language: Language? = nil
     ) async throws -> ASRResult {
-        // Check file size to decide streaming vs memory loading
-        if config.streamingEnabled {
-            let audioFile = try AVAudioFile(forReading: url)
-            let inputFormat = audioFile.processingFormat
-            let sampleRateRatio = Double(config.sampleRate) / inputFormat.sampleRate
-            let estimatedSamples = Int((Double(audioFile.length) * sampleRateRatio).rounded(.up))
+        try await withTranscriptionProgress { emitter in
+            // Check file size to decide streaming vs memory loading
+            if config.streamingEnabled {
+                let audioFile = try AVAudioFile(forReading: url)
+                let inputFormat = audioFile.processingFormat
+                let sampleRateRatio = Double(config.sampleRate) / inputFormat.sampleRate
+                let estimatedSamples = Int((Double(audioFile.length) * sampleRateRatio).rounded(.up))
 
-            if estimatedSamples > config.streamingThreshold {
-                return try await transcribeDiskBacked(url, decoderState: &decoderState, language: language)
+                if estimatedSamples > config.streamingThreshold {
+                    return try await processDiskBacked(url, language: language, emitter: emitter)
+                }
             }
-        }
 
-        let audioFloatArray = try audioConverter.resampleAudioFile(url)
-        let result = try await transcribe(audioFloatArray, decoderState: &decoderState, language: language)
-        return result
+            let audioFloatArray = try audioConverter.resampleAudioFile(url)
+            return try await transcribeWithState(
+                audioFloatArray, decoderState: &decoderState, language: language, emitter: emitter)
+        }
     }
 
     /// Transcribe audio from a file URL using disk-backed chunked processing.
@@ -507,6 +545,13 @@ public actor AsrManager {
     public func transcribeDiskBacked(
         _ url: URL, decoderState: inout TdtDecoderState, language: Language? = nil
     ) async throws -> ASRResult {
+        try await withTranscriptionProgress { emitter in
+            try await processDiskBacked(url, language: language, emitter: emitter)
+        }
+    }
+
+    private func processDiskBacked(_ url: URL, language: Language?, emitter: ProgressEmitter?) async throws -> ASRResult
+    {
         guard isAvailable else { throw ASRError.notInitialized }
 
         let startTime = Date()
@@ -519,44 +564,17 @@ public actor AsrManager {
             resamplerQuality: config.resamplerQuality
         )
 
-        let totalSamples = sampleSource.sampleCount
+        defer { sampleSource.cleanup() }
         let minimumRequiredSamples = ASRConstants.minimumRequiredSamples(forSampleRate: config.sampleRate)
-        guard totalSamples >= minimumRequiredSamples else {
-            sampleSource.cleanup()
-            throw ASRError.invalidAudioData
-        }
+        guard sampleSource.sampleCount >= minimumRequiredSamples else { throw ASRError.invalidAudioData }
 
-        let shouldEmitProgress = totalSamples > 240_000
-        if shouldEmitProgress {
-            _ = await progressEmitter.ensureSession()
-        }
-
-        do {
-            let processor = ChunkProcessor(sampleSource: sampleSource)
-            let result = try await processor.process(
-                using: self,
-                startTime: startTime,
-                progressHandler: { [weak self] progress in
-                    guard let self else { return }
-                    await self.progressEmitter.report(progress: progress)
-                },
-                language: language
-            )
-
-            sampleSource.cleanup()
-
-            if shouldEmitProgress {
-                await progressEmitter.finishSession()
-            }
-
-            return result
-        } catch {
-            sampleSource.cleanup()
-            if shouldEmitProgress {
-                await progressEmitter.failSession(error)
-            }
-            throw error
-        }
+        let processor = ChunkProcessor(sampleSource: sampleSource)
+        return try await processor.process(
+            using: self,
+            startTime: startTime,
+            progressHandler: { await emitter?.report(progress: $0) },
+            language: language
+        )
     }
 
     /// Transcribe audio from raw float samples.
@@ -572,8 +590,7 @@ public actor AsrManager {
     ///   - reuse: Optional context for repeated calls on one growing recording (previews, then a final
     ///     pass). Windows byte-identical to ones decoded earlier through the same context are not decoded
     ///     again; see ``BatchWindowReuseContext``. `nil` (the default) decodes every window.
-    /// - Note: Progress stream is emitted only when `audioSamples.count > ASRConstants.maxModelSamples` (~15s).
-    ///         Use `transcriptionProgressStream` before calling this method to observe progress.
+    /// - Note: Subscribe to `transcriptionProgressStream` before calling this method to observe progress.
     /// - Returns: An ASRResult containing the transcribed text and token timings
     /// - Throws: ASRError if transcription fails or models are not initialized
     public func transcribe(
@@ -582,23 +599,22 @@ public actor AsrManager {
         language: Language? = nil,
         reuse: BatchWindowReuseContext? = nil
     ) async throws -> ASRResult {
-        let shouldEmitProgress = audioSamples.count > ASRConstants.maxModelSamples
-        if shouldEmitProgress {
-            _ = await progressEmitter.ensureSession()
+        try await withTranscriptionProgress { emitter in
+            try await transcribeWithState(
+                audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter)
         }
+    }
+
+    private func withTranscriptionProgress(
+        _ transcribe: (ProgressEmitter?) async throws -> ASRResult
+    ) async throws -> ASRResult {
+        guard await progressEmitter.claimSession() else { return try await transcribe(nil) }
         do {
-            let result = try await transcribeWithState(
-                audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache)
-
-            if shouldEmitProgress {
-                await progressEmitter.finishSession()
-            }
-
+            let result = try await transcribe(progressEmitter)
+            await progressEmitter.finishSession()
             return result
         } catch {
-            if shouldEmitProgress {
-                await progressEmitter.failSession(error)
-            }
+            await progressEmitter.failSession(error)
             throw error
         }
     }

@@ -24,6 +24,11 @@ The paper introduces a dynamic programming algorithm for CTC-based keyword spott
 
 Both approaches achieve identical 99.4% accuracy. Approach 1 is faster but only works with TDT-CTC-110M because that model has a built-in CTC head. Approach 2 works with any TDT model but loads a separate CTC encoder.
 
+Both CTC models are English-only. For other languages, v3-family models (v3, Ultra, Redux, ...) can bias
+decoding directly, without a CTC model: `await asrManager.setCustomVocabulary([CustomVocabularyTerm(text: "Giano")])`.
+This applies the Nemotron engine (`NemotronVocabularyBias`, see [NemotronMultilingual.md](NemotronMultilingual.md))
+to the joint's top-64 logits in the greedy decode; like there, an over-fire cannot be undone.
+
 ## Optional preflight for transcript-only consumers
 
 A prepared `VocabularyBoostingSession` can check whether a transcript has any
@@ -412,7 +417,7 @@ path finally did after overlap arbitration:
 - `applied` — comparison passed and the candidate was written to the legacy transcript.
 - `rejectedByComparison` — the legacy floating-point comparison ran and rejected the candidate.
 - `unavailableEvidence` — the comparison could not run, for example because tokenizer evidence was
-  unavailable.
+  unavailable, or the span holds a word from the term's `neverReplace` list.
 - `supersededByOverlap` — comparison passed, but a selected candidate overlapped its word span, or it
   borrowed another occurrence's CTC alignment for the same term (see "Preserving recognized words").
 
@@ -485,6 +490,34 @@ let vocabulary = CustomVocabularyContext(terms: [
 - The rescorer checks similarity against both the canonical term and all aliases
 - When a match is found (via canonical or alias), the **canonical form** is used in the output
 - Aliases are useful for terms with accented characters, hyphens, or common ASR mishearings
+
+#### Vocabulary file fields
+
+`CustomVocabularyContext.load(from:)` (and the CLI's `--custom-vocab`) reads a JSON file. Not every field is read by every path (#1193):
+
+| Field | CTC rescoring (`VocabularyBoostingSession`, `configureVocabularyBoosting`, CLI) | Decode-time bias (`setCustomVocabulary`) |
+|---|---|---|
+| `terms[].text`, `terms[].aliases` | yes | yes |
+| `terms[].weight` | no | yes: the boost; 0 or less turns the term off, above 6.0 falls back to the default 4.5 |
+| `terms[].minSimilarity` | yes: replaces the vocabulary's value for that term | no |
+| `terms[].ctcTokenIds` | yes: used as given instead of tokenizing `text` | no |
+| `terms[].neverReplace` | yes: a span holding one of these words or phrases is never replaced by the term | no |
+| `minSimilarity` | yes: a floor, so it raises a lower override or size default | no |
+| `minTermLength` (default 3) | yes: shorter terms are skipped | no |
+
+`alpha`, `minCtcScore` and `minCombinedConfidence` are decoded but no path reads them today.
+
+`neverReplace` lists ordinary words a term is mistaken for. A candidate span that contains one of them as whole
+words, ignoring case and punctuation, keeps its transcribed text, so `мы` blocks `Мы могли,` but not `мыло`:
+
+```json
+{"terms": [{"text": "MyRemotely", "aliases": ["My Remotely"], "neverReplace": ["мы могли", "мы можем"]}]}
+```
+
+To find what to list, run the batch CLI with `--vocab-report report.json`. It writes every candidate the rescorer
+weighed, as `ctcTokenEvaluateCandidates` returns it: the term and alias, similarity, raw CTC scores, boost,
+outcome and reason, next to the transcript before and after rescoring. With `--files-from` and more than one file,
+the path is a directory and each file gets its own report.
 
 ## Frame-Level Scoring Details
 
@@ -845,6 +878,26 @@ try await manager.configureVocabularyBoosting(
 
 The same `config:` applies to `VocabularyBoostingSession` in batch mode, which showed the same keyword-count
 trade-off before #1100 (Earnings-22 TP/FP/FN 1211/4/63 floors off, 1100/2/174 floors on).
+
+#### Spotter score floor
+
+A rescue also needs a spotter hit of at least −6.5 per token, the score at which a session lists a term in
+`detectedTerms`. This floor is fixed; `Thresholds.detectionMinScore` still changes only what is reported.
+Weaker hits are partial matches on other words. In "Police superintendent Chandra Shekhar Solanki said…",
+TDT heard "Shanra Shankhar Solansky". With `Solanki` listed, the spotter also matched both other names at
+−7.0, and the transcript read "Solanki Solanki Solanki". The spotter still searches down to −10 (relaxed
+for longer terms), and only the hits that anchor a rescue need −6.5. Same benchmark and alignment as above,
+on main e05cb637:
+
+| Rescue floor | −10, relaxed (before) | −8.5 | −7.5 | −6.5 (default) |
+|---|---|---|---|---|
+| Listed terms at the reference position | 936 | 935 | 933 | 930 |
+| Listed terms written anywhere else | 66 | 61 | 55 | 38 |
+| WER (benchmark average) | 13.70% | 13.70% | 13.69% | 13.65% |
+
+On LibriSpeech test-clean (2,620 utterances, TDT v3), every utterance listed the same 8 terms that none of
+them says (`Tuist`, `Sora`, `Codex`, `Qualtrics`, `Matterport`, `Shelby`, `Solanki`, `NVIDIA`). False insertions
+fell from 353 to 162 and WER (benchmark average) from 3.30% to 2.86%; no utterance got worse.
 
 ## BK-Tree Approximate String Matching (Experimental)
 

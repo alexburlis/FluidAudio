@@ -98,17 +98,27 @@ final class SlidingWindowFinalWindowRegressionTests: XCTestCase {
     }
 
     private func streamTranscript(
-        _ url: URL, models: AsrModels, chunkSeconds: TimeInterval? = nil
+        _ url: URL, models: AsrModels, chunkSeconds: TimeInterval? = nil, config: SlidingWindowAsrConfig? = nil
+    ) async throws
+        -> String
+    {
+        try await streamTranscript(
+            samples: try loadSamples(url), models: models, chunkSeconds: chunkSeconds, config: config)
+    }
+
+    private func streamTranscript(
+        samples: [Float], models: AsrModels, chunkSeconds: TimeInterval? = nil,
+        config: SlidingWindowAsrConfig? = nil
     ) async throws
         -> String
     {
         let manager =
-            chunkSeconds.map { SlidingWindowAsrManager(config: SlidingWindowAsrConfig(chunkSeconds: $0)) }
+            config.map { SlidingWindowAsrManager(config: $0) }
+            ?? chunkSeconds.map { SlidingWindowAsrManager(config: SlidingWindowAsrConfig(chunkSeconds: $0)) }
             ?? SlidingWindowAsrManager()
         try await manager.loadModels(models)
         try await manager.startStreaming()
 
-        let samples = try loadSamples(url)
         let chunk = 16_000  // 1 s
         var position = 0
         while position < samples.count {
@@ -240,5 +250,53 @@ final class SlidingWindowFinalWindowRegressionTests: XCTestCase {
                     text.contains(artifact), "\(fixture.file): seam artifact '\(artifact)' survived in: \(text)")
             }
         }
+    }
+
+    /// A short utterance whose opening windows emit no tokens still advances the
+    /// carried decoder state. Before, the final re-decode reused that state and
+    /// kept only the last words: "como yo pienso" instead of the ten-word
+    /// sentence batch returns. The 3 s clip is UTEP DRAL `ES_002_3.34.wav`
+    /// (CC0); provenance is in `Fixtures/dral-es-002-3.34-3s-16k-mono.json`.
+    func testTokenEmptyOpeningWindowsKeepTheUtterancesStart() async throws {
+        let models = try await loadModels()
+        let url = try fixtureURL("dral-es-002-3.34-3s-16k-mono.wav")
+        // Small chunks behind a long left context, as a live captioner runs them.
+        let config = SlidingWindowAsrConfig(
+            chunkSeconds: 1, hypothesisChunkSeconds: 1, leftContextSeconds: 11, rightContextSeconds: 0.4,
+            minContextForConfirmation: 10, confirmationThreshold: 0.80)
+        let text = try await streamTranscript(url, models: models, config: config).lowercased()
+        XCTAssertTrue(
+            text.contains("lo estoy interpretando como yo quiero"),
+            "streaming transcript lost the utterance's start: \(text)")
+        XCTAssertTrue(text.contains("como yo pienso"), "streaming transcript lost its tail: \(text)")
+    }
+
+    /// The first window to emit text can be an interior one (#1183): the blank
+    /// windows before it have moved the carried decoder state past the start of
+    /// the retained audio, exactly as before the final window above. Before, a
+    /// second of leading silence cost the sentence its first three words, and
+    /// the sentence spoken twice came back once.
+    func testInteriorFirstEmittingWindowKeepsTheUtterancesStart() async throws {
+        let models = try await loadModels()
+        let spanish = try loadSamples(try fixtureURL("dral-es-002-3.34-3s-16k-mono.wav"))
+        let english = try loadSamples(try fixtureURL("03-diff-explanation-16.9s.wav"))
+        let config = SlidingWindowAsrConfig(
+            chunkSeconds: 1, hypothesisChunkSeconds: 1, leftContextSeconds: 11, rightContextSeconds: 0.4,
+            minContextForConfirmation: 10, confirmationThreshold: 0.80)
+        let sentence = "lo estoy interpretando como yo quiero y como yo pienso"
+
+        let afterSilence = try await streamTranscript(
+            samples: [Float](repeating: 0, count: 16_000) + spanish + english, models: models, config: config
+        ).lowercased()
+        XCTAssertTrue(
+            afterSilence.contains(sentence), "streaming transcript lost the utterance's start: \(afterSilence)")
+        XCTAssertTrue(
+            afterSilence.contains("in that difference"), "streaming transcript lost its tail: \(afterSilence)")
+
+        let twice = try await streamTranscript(samples: spanish + spanish, models: models, config: config)
+            .lowercased()
+        XCTAssertEqual(
+            twice.components(separatedBy: sentence).count - 1, 2,
+            "the sentence spoken twice must come back twice: \(twice)")
     }
 }

@@ -20,13 +20,20 @@ enum CohereTranscribeCommand {
         var encoderDir: String?
         var decoderDir: String?
         var vocabDir: String?
-        var language: CohereAsrConfig.Language = .english
+        var language: CohereAsrConfig.Language? = .english
+        var transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim
+        var model: CohereAsrConfig.Model = .transcribeMarch2026
         var maxTokens: Int?
-        var repetitionPenalty: Float = 1.1
-        var noRepeatNgram = 3
+        var repetitionPenalty: Float?
+        var noRepeatNgram: Int?
         var computeUnits = CohereComputeUnitsOption()
-        var decoderVariant: CoherePipeline.DecoderVariant = .v3
+        var decoderVariant: CoherePipeline.DecoderVariant?
         var repeatCount = 1
+        var chunking: CoherePipeline.ChunkingMode = .automatic
+        var skipSilentWindows = false
+        var maxConcurrency = 1
+        var printTimestamps = false
+        var wordTimestamps = true
 
         var i = 1
         while i < arguments.count {
@@ -60,13 +67,39 @@ enum CohereTranscribeCommand {
                     i += 1
                 }
             case "--language", "-l":
-                if i + 1 < arguments.count,
+                if i + 1 < arguments.count, arguments[i + 1].lowercased() == "auto" {
+                    language = nil
+                    i += 1
+                } else if i + 1 < arguments.count,
                     let lang = CohereAsrConfig.Language(rawValue: arguments[i + 1].lowercased())
                 {
                     language = lang
                     i += 1
                 } else {
                     logger.error("Unknown language '\(arguments[safe: i + 1] ?? "<nil>")'")
+                    exit(1)
+                }
+            case "--model":
+                if i + 1 < arguments.count,
+                    let m = CohereAsrConfig.Model(rawValue: arguments[i + 1].lowercased())
+                {
+                    model = m
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown model '\(arguments[safe: i + 1] ?? "<nil>")' (expected "
+                            + CohereAsrConfig.Model.allCases.map(\.rawValue).joined(separator: ", ") + ")")
+                    exit(1)
+                }
+            case "--transcript-mode":
+                if i + 1 < arguments.count,
+                    let mode = CohereAsrConfig.TranscriptMode(rawValue: arguments[i + 1].lowercased())
+                {
+                    transcriptMode = mode
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown transcript mode '\(arguments[safe: i + 1] ?? "<nil>")' (expected verbatim or clean)")
                     exit(1)
                 }
             case "--max-tokens":
@@ -89,15 +122,39 @@ enum CohereTranscribeCommand {
                     repeatCount = max(1, v)
                     i += 1
                 }
+            case "--chunking":
+                if i + 1 < arguments.count, let mode = parseChunking(arguments[i + 1]) {
+                    chunking = mode
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown chunking '\(arguments[safe: i + 1] ?? "<nil>")' "
+                            + "(expected automatic, sliding, pause or pause:<maxSeconds>[:<searchSeconds>])")
+                    exit(1)
+                }
+            case "--skip-silent":
+                skipSilentWindows = true
+            case "--timestamps", "-t":
+                printTimestamps = true
+            case "--no-word-timestamps":
+                wordTimestamps = false
+            case "--concurrency":
+                if i + 1 < arguments.count, let v = Int(arguments[i + 1]) {
+                    maxConcurrency = max(1, v)
+                    i += 1
+                }
             case "--decoder-variant":
                 if i + 1 < arguments.count {
                     switch arguments[i + 1].lowercased() {
+                    case "v5-int8", "v5int8": decoderVariant = .v5Int8
+                    case "v5": decoderVariant = .v5
+                    case "v4": decoderVariant = .v4
                     case "v3": decoderVariant = .v3
                     case "v2": decoderVariant = .v2
                     case "v1": decoderVariant = .v1
                     default:
                         logger.error(
-                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2 or v3)")
+                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2, v3, v4, v5 or v5-int8)")
                         exit(1)
                     }
                     i += 1
@@ -106,6 +163,19 @@ enum CohereTranscribeCommand {
                 logger.warning("Ignoring unknown option: \(arg)")
             }
             i += 1
+        }
+
+        // Reject what the chosen checkpoint cannot do before the models load.
+        if language == nil, !model.detectsLanguage {
+            logger.error(
+                "--language auto needs a 2.0 model (--model 2.0-nano or 2.0); Cohere Transcribe "
+                    + "\(model.rawValue) does not detect the language.")
+            exit(1)
+        }
+        if transcriptMode != .verbatim, !model.supportsTranscriptModes {
+            logger.warning(
+                "--transcript-mode \(transcriptMode.rawValue) is ignored by Cohere Transcribe "
+                    + "\(model.rawValue); only the 2.0 models have transcript modes.")
         }
 
         // Resolve encoder/decoder/vocab directories: explicit flags win,
@@ -125,14 +195,42 @@ enum CohereTranscribeCommand {
             encoderDir: URL(fileURLWithPath: encDir),
             decoderDir: URL(fileURLWithPath: decDir),
             vocabDir: URL(fileURLWithPath: vocDir),
+            model: model,
             language: language,
+            transcriptMode: transcriptMode,
             maxTokens: maxTokens,
             repetitionPenalty: repetitionPenalty,
             noRepeatNgram: noRepeatNgram,
             computeUnits: computeUnits,
             decoderVariant: decoderVariant,
-            repeatCount: repeatCount
+            repeatCount: repeatCount,
+            chunking: chunking,
+            skipSilentWindows: skipSilentWindows,
+            maxConcurrency: maxConcurrency,
+            wordTimestamps: wordTimestamps,
+            printTimestamps: printTimestamps
         )
+    }
+
+    /// `automatic`, `sliding`, `pause`, `pause:<maxSeconds>` or `pause:<maxSeconds>:<searchSeconds>`.
+    static func parseChunking(_ text: String) -> CoherePipeline.ChunkingMode? {
+        let parts = text.lowercased().split(separator: ":").map(String.init)
+        switch parts.first {
+        case "automatic", "auto": return parts.count == 1 ? .automatic : nil
+        case "sliding": return parts.count == 1 ? .sliding : nil
+        case "pause":
+            switch parts.count {
+            case 1: return .pauseAligned()
+            case 2:
+                guard let maxSeconds = Float(parts[1]) else { return nil }
+                return .pauseAligned(maxSeconds: maxSeconds)
+            case 3:
+                guard let maxSeconds = Float(parts[1]), let searchSeconds = Float(parts[2]) else { return nil }
+                return .pauseAligned(maxSeconds: maxSeconds, searchSeconds: searchSeconds)
+            default: return nil
+            }
+        default: return nil
+        }
     }
 
     private static func transcribe(
@@ -140,13 +238,20 @@ enum CohereTranscribeCommand {
         encoderDir: URL,
         decoderDir: URL,
         vocabDir: URL,
-        language: CohereAsrConfig.Language,
+        model: CohereAsrConfig.Model,
+        language: CohereAsrConfig.Language?,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
         maxTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         computeUnits: CohereComputeUnitsOption,
-        decoderVariant: CoherePipeline.DecoderVariant,
-        repeatCount: Int
+        decoderVariant: CoherePipeline.DecoderVariant?,
+        repeatCount: Int,
+        chunking: CoherePipeline.ChunkingMode,
+        skipSilentWindows: Bool,
+        maxConcurrency: Int,
+        wordTimestamps: Bool,
+        printTimestamps: Bool
     ) async {
         guard #available(macOS 14, iOS 17, *) else {
             logger.error("Cohere mixed pipeline requires macOS 14 or later")
@@ -163,24 +268,53 @@ enum CohereTranscribeCommand {
             logger.info("Encoder dir:  \(encoderDir.path)")
             logger.info("Decoder dir:  \(decoderDir.path)")
             logger.info("Vocab dir:    \(vocabDir.path)")
-            logger.info("Language:     \(language.englishName) (\(language.rawValue))")
+            logger.info("Model:        Cohere Transcribe \(model.rawValue)")
+            if let language {
+                logger.info("Language:     \(language.englishName) (\(language.rawValue))")
+            } else {
+                logger.info("Language:     auto (<|unklang|>)")
+            }
+            if model.supportsTranscriptModes {
+                logger.info("Mode:         \(transcriptMode.rawValue)")
+            }
+            logger.info(
+                "Penalties:    repetition \(repetitionPenalty ?? model.defaultRepetitionPenalty), "
+                    + "no-repeat n-gram \(noRepeatNgram ?? model.defaultNoRepeatNgram)"
+                    + (repetitionPenalty == nil && noRepeatNgram == nil ? " (model defaults)" : ""))
 
-            logger.info("Decoder:      \(decoderVariant)")
+            logger.info(
+                "Decoder:      \(decoderVariant.map { "\($0)" } ?? "model default (v5 for 2.0, v3 for 03-2026)")")
+            logger.info(
+                "Long-form:    chunking \(chunking), skip silent \(skipSilentWindows), "
+                    + "concurrency \(maxConcurrency)")
 
             let loadStart = CFAbsoluteTimeGetCurrent()
             let models = try await CoherePipeline.loadModels(
                 encoderDir: encoderDir,
                 decoderDir: decoderDir,
                 vocabDir: vocabDir,
+                model: model,
                 decoderVariant: decoderVariant,
                 computeUnits: computeUnits.shared,
                 encoderComputeUnits: computeUnits.encoder,
-                decoderComputeUnits: computeUnits.decoder)
+                decoderComputeUnits: computeUnits.decoder,
+                wordTimestamps: wordTimestamps)
             let loadSecs = CFAbsoluteTimeGetCurrent() - loadStart
             logger.info("Models loaded in \(String(format: "%.2f", loadSecs))s")
             logger.info(
                 "Encoder compute: \(CoherePipeline.describe(models.encoderComputeUnits)), "
-                    + "decoder compute: \(CoherePipeline.describe(models.decoderComputeUnits))")
+                    + "decoder compute: \(CoherePipeline.describe(models.decoderComputeUnits)), "
+                    + "decoder \(models.decoderVariant)")
+            if let alignment = models.alignment {
+                logger.info(
+                    "Word timestamps: on (\(alignment.vocabSize) CTC classes, heads on "
+                        + "\(CoherePipeline.describe(alignment.computeUnits)))")
+            } else if printTimestamps {
+                logger.warning(
+                    "--timestamps: no word timestamp heads loaded (03-2026 has none; for 2.0 the model dir "
+                        + "needs cohere_encoder_v3.mlmodelc, cohere_alignment_head.mlmodelc and "
+                        + "alignment_tokenizer.json)")
+            }
             logFootprint("after load")
 
             let pipeline = CoherePipeline()
@@ -193,9 +327,13 @@ enum CohereTranscribeCommand {
                     audio: samples,
                     models: models,
                     language: language,
+                    transcriptMode: transcriptMode,
                     maxNewTokens: maxTokens,
                     repetitionPenalty: repetitionPenalty,
-                    noRepeatNgram: noRepeatNgram)
+                    noRepeatNgram: noRepeatNgram,
+                    chunking: chunking,
+                    skipSilentWindows: skipSilentWindows,
+                    maxConcurrency: maxConcurrency)
                 if repeatCount > 1 {
                     logger.info(
                         "Run \(run)/\(repeatCount): encoder \(String(format: "%.3f", r.encoderSeconds))s, "
@@ -212,8 +350,19 @@ enum CohereTranscribeCommand {
             logger.info("COHERE TRANSCRIBE (fixed pipeline)")
             logger.info(String(repeating: "=", count: 60))
             print(result.text)
+            if printTimestamps, let words = result.wordTimings {
+                for word in words {
+                    print(String(format: "[%8.2f - %8.2f] %@", word.startTime, word.endTime, word.word))
+                }
+            }
             logger.info("")
             logger.info("Tokens generated: \(result.tokenIds.count)")
+            if let words = result.wordTimings {
+                logger.info("Words timed:      \(words.count)")
+                if let error = result.alignmentError {
+                    logger.warning("Alignment:        \(error)")
+                }
+            }
             logger.info("Decoder cache:    \(models.cacheLength) slots")
             if result.cappedWindows > 0 {
                 logger.warning(
@@ -221,6 +370,9 @@ enum CohereTranscribeCommand {
             }
             logger.info("Encoder time:  \(String(format: "%.3f", result.encoderSeconds))s")
             logger.info("Decoder time:  \(String(format: "%.3f", result.decoderSeconds))s")
+            if models.alignment != nil {
+                logger.info("Alignment time: \(String(format: "%.3f", result.alignmentSeconds))s")
+            }
             logger.info("Total time:    \(String(format: "%.3f", result.totalSeconds))s")
             logger.info("RTFx:          \(String(format: "%.2f", rtfx))x")
             logFootprint("after transcribe")
@@ -260,17 +412,39 @@ enum CohereTranscribeCommand {
                 cohere_decoder_cache_external_v2.mlmodelc  (v2 — static shapes, 108-slot cache)
                 cohere_decoder_cache_external.mlmodelc     (v1 — FP16 dynamic RangeDim)
                 vocab.json  (in --vocab-dir / --model-dir)
+              2.0 word timestamps (loaded when present, next to the encoder / vocab):
+                cohere_encoder_v2.mlmodelc, cohere_alignment_head.mlmodelc, alignment_tokenizer.json
 
             Decode options:
+                --model <id>                    Checkpoint the models were exported from:
+                                                 03-2026 (default), 2.0-nano, 2.0
                 --language, -l <code>           en / fr / de / es / it / pt / nl / pl / el /
-                                                 ar / ja / zh / ko / vi  (default: en)
+                                                 ar / ja / zh / ko / vi  (default: en), or
+                                                 auto to let 2.0 detect the language
+                --transcript-mode <mode>        2.0 only: verbatim (default) or clean
                 --max-tokens <n>                Max decoded tokens per 35 s window
-                                                (default: all the cache holds — 99 v2, 247 v3)
-                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables (default: 1.1)
-                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables (default: 3)
-                --decoder-variant <v1|v2|v3>    Decoder to load (default: v3)
+                                                (default: all the cache holds: 247 for 03-2026,
+                                                 251 for 2.0 on the 256-slot v3 decoder; 99 / 103 on v2)
+                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables
+                                                (default: 1.1 for 03-2026, off for 2.0)
+                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
+                                                (default: 3 for 03-2026, off for 2.0)
+                --decoder-variant <v1..v5|v5-int8>
+                                                Decoder to load (default: v5-int8 for 2.0 Nano,
+                                                v5 for 2.0, v3 for 03-2026)
                 --repeat <n>                    Transcribe the file n times in one process and
                                                 log per-run timings + footprint (default: 1)
+
+            Long-form (audio over 35 s):
+                --chunking <mode>               automatic (default: pause chunks for a named ja/zh,
+                                                 35 s / 5 s sliding windows otherwise), sliding,
+                                                 pause, pause:<maxSeconds>[:<searchSeconds>]
+                --skip-silent                   Skip windows whose peak stays below -60 dBFS
+                --concurrency <n>               Windows decoded at once (default: 1)
+
+            Word timestamps (Cohere Transcribe 2.0 / 2.0 Nano):
+                --timestamps, -t                Print one "[start - end] word" line per timed word
+                --no-word-timestamps            Do not load the word timestamp heads
 
             \(CohereComputeUnitsOption.usage)
 
@@ -280,6 +454,11 @@ enum CohereTranscribeCommand {
                     --decoder-dir /path/to/f16 \\
                     --vocab-dir  /path/to/f16 \\
                     --language en
+
+            Example (Cohere Transcribe 2.0 Nano, language detection, clean transcript):
+                fluidaudio cohere-transcribe audio.wav \\
+                    --model 2.0-nano --model-dir /path/to/nano/q8 \\
+                    --language auto --transcript-mode clean
             """
         )
     }

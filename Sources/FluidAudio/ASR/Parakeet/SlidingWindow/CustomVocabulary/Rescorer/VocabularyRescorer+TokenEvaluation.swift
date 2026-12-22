@@ -39,6 +39,24 @@ extension VocabularyRescorer {
         cbw: Float,
         marginSeconds: Double
     ) -> CTCMatchResult {
+        // The caller listed a word of this span as one the term never replaces (#1193).
+        if let entries = neverReplaceForms[candidate.vocabTerm.lowercased()],
+            let entry = Self.neverReplaceEntry(in: candidate.originalPhrase, entries: entries)
+        {
+            debugLog("  [SKIP] '\(candidate.originalPhrase)': '\(candidate.vocabTerm)' never replaces '\(entry)'")
+            return CTCMatchResult(
+                shouldReplace: false,
+                comparisonWasPerformed: false,
+                originalScore: -Float.infinity,
+                boostedVocabScore: -Float.infinity,
+                rawVocabularyCTCScore: nil,
+                rawOriginalCTCScore: nil,
+                effectiveBoost: nil,
+                replacement: candidate.vocabTerm,
+                reason: "'\(entry)' is in the neverReplace list of '\(candidate.vocabTerm)'"
+            )
+        }
+
         let searchWindow = Self.protectedSearchWindow(
             for: candidate, wordTimings: wordTimings, recognizedSpans: recognizedSpans, frameDuration: frameDuration,
             frameCount: logProbs.count, marginSeconds: marginSeconds)
@@ -120,6 +138,23 @@ extension VocabularyRescorer {
             )
         }
 
+        // A phrase the verifier cannot spell has no meaningful CTC score, and almost any term beats it. An exact
+        // spelling or alias match keeps the comparison, since the text already names the term (#1193).
+        if candidate.similarity < 1, Self.isMostlyUnknown(originalTokens, unknownTokenId: tokenizer.unknownTokenId) {
+            debugLog("  [SKIP] '\(candidate.originalPhrase)' is outside the CTC vocabulary")
+            return CTCMatchResult(
+                shouldReplace: false,
+                comparisonWasPerformed: false,
+                originalScore: -Float.infinity,
+                boostedVocabScore: vocabCtcScore,
+                rawVocabularyCTCScore: vocabCtcScore.isFinite ? vocabCtcScore : nil,
+                rawOriginalCTCScore: nil,
+                effectiveBoost: nil,
+                replacement: candidate.vocabTerm,
+                reason: "Original phrase is outside the CTC vocabulary"
+            )
+        }
+
         // Only the term's search is bounded at recognized occurrences. The original phrase keeps its own
         // span plus margin: a truncated window can cut the phrase's own last token (CTC lags TDT by about a
         // frame) and let a weak term beat a degenerate original score.
@@ -172,7 +207,25 @@ extension VocabularyRescorer {
         let boostedVocabScore = vocabCtcScore + adaptiveCbwValue
 
         // CTC-vs-CTC comparison
-        let shouldReplace = boostedVocabScore > originalCtcScore
+        guard
+            let shouldReplace = CtcScoreComparison.shouldReplace(
+                original: originalCtcScore, vocabulary: vocabCtcScore, boost: adaptiveCbwValue,
+                exactAlias: candidate.similarity == 1
+            )
+        else {
+            debugLog("  [CTC unavailable] Skipping '\(candidate.originalPhrase)' vs '\(candidate.vocabTerm)'")
+            return CTCMatchResult(
+                shouldReplace: false,
+                comparisonWasPerformed: false,
+                originalScore: originalCtcScore,
+                boostedVocabScore: boostedVocabScore,
+                rawVocabularyCTCScore: vocabCtcScore.isFinite ? vocabCtcScore : nil,
+                rawOriginalCTCScore: originalCtcScore.isFinite ? originalCtcScore : nil,
+                effectiveBoost: adaptiveCbwValue.isFinite ? adaptiveCbwValue : nil,
+                replacement: candidate.vocabTerm,
+                reason: "CTC comparison unavailable: missing alignment or non-finite score"
+            )
+        }
 
         // Debug output
         let label = candidate.spanLength > 1 ? "[MULTI] " : ""
@@ -231,13 +284,19 @@ extension VocabularyRescorer {
         )
     }
 
+    /// Whether more than half of `tokens` are `unknownTokenId`. The CTC verifier's vocabulary is English, so a
+    /// Cyrillic word encodes to a word boundary followed by one `<unk>` per letter.
+    static func isMostlyUnknown(_ tokens: [Int], unknownTokenId: Int) -> Bool {
+        tokens.filter { $0 == unknownTokenId }.count * 2 > tokens.count
+    }
+
     /// Whether the TDT decoder heard every word of the candidate's span with at least
     /// `ContextBiasingConstants.confidentWordMinConfidence`. A word of punctuation alone (a standalone `-`) isn't
     /// speech and doesn't count either way (#1151).
     static func isConfidentlyHeard(_ candidate: CTCMatchCandidate, wordTimings: [WordTiming]) -> Bool {
         let spoken = candidate.spanIndices.filter { index in
             !wordTimings.indices.contains(index)
-                || wordTimings[index].word.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+                || wordTimings[index].word.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
         }
         guard !spoken.isEmpty else { return false }
         return spoken.allSatisfy { index in

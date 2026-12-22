@@ -46,10 +46,13 @@ struct UnifiedMelExtractor {
     ///     `validCount` samples are real audio (the rest is padding), matching how
     ///     the managers fill the CoreML preprocessor's `audio_signal` input.
     ///   - validCount: number of real samples at the head of `window`.
+    ///   - endsAudio: the window holds the end of the recording; see `validFrameCount`.
     /// - Returns: `mel` shaped `[1, nMels, totalFrames]` and `melLength` (`[1]`,
     ///   int32) holding the number of valid mel frames — identical contract to the
     ///   CoreML preprocessor outputs.
-    func features(window: [Float], validCount: Int) throws -> (mel: MLMultiArray, length: MLMultiArray) {
+    func features(
+        window: [Float], validCount: Int, endsAudio: Bool = false
+    ) throws -> (mel: MLMultiArray, length: MLMultiArray) {
         // Time-major [totalFrames * nMels] raw log-mel over the full window.
         var flat = mel.computeFlatTransposed(
             audio: window,
@@ -65,7 +68,8 @@ struct UnifiedMelExtractor {
         // so the final tensor frame is always normalized to 0. Getting this off by
         // one only nudges WER at large chunks but balloons it at tiny chunks,
         // whose decoded frames sit right at this boundary.
-        let validFrames = min(validCount / hopLength, totalFrames)
+        let validFrames = Self.validFrameCount(
+            validCount: validCount, hopLength: hopLength, totalFrames: totalFrames, endsAudio: endsAudio)
         normalizePerFeature(&flat, frames: totalFrames, validFrames: validFrames)
 
         let melArray = try MLMultiArray(
@@ -83,6 +87,32 @@ struct UnifiedMelExtractor {
         let lengthArray = try MLMultiArray(shape: [1], dataType: .int32)
         lengthArray[0] = NSNumber(value: validFrames)
         return (melArray, lengthArray)
+    }
+
+    /// Mel frames per encoder frame: FastConformer subsamples by 8 with three stride-2 convolutions.
+    static let melFramesPerEncoderFrame = 8
+
+    /// Valid mel frames for `validCount` real samples.
+    ///
+    /// Mid-stream windows use `floor(L / hop)` (see `features`), as current NeMo's
+    /// `get_seq_len` does. A window that ends the recording counts the frame centred on
+    /// its last samples too, `floor(L / hop) + 1` (#1226), and then never leaves 7 or 8
+    /// valid mel frames in the last encoder frame: it lowers the count to 6 there (#1269).
+    ///
+    /// The encoder masks each stride-2 stage of its subsampling to that stage's own length.
+    /// With 7 or 8 valid mel frames, no masked step falls inside the last encoder frame's
+    /// receptive field, and the RNNT dropped the final punctuation, sometimes with the last
+    /// word, at every such length measured: the 1 in 4 recordings whose length mod 80 ms is
+    /// 60 ms or more. Lowering the count keeps the encoder length and leaves out at most the
+    /// last 20 ms of audio. Counting on into the zero padding (one more encoder frame) also
+    /// kept the final token, but then 36 of 150 LibriSpeech transcripts differed from the
+    /// same clip cut 10 ms shorter; after lowering, 2 did, each now ending in a period.
+    static func validFrameCount(validCount: Int, hopLength: Int, totalFrames: Int, endsAudio: Bool) -> Int {
+        guard validCount > 0 else { return 0 }
+        guard endsAudio else { return min(validCount / hopLength, totalFrames) }
+        let frames = min(validCount / hopLength + 1, totalFrames)
+        let inLastEncoderFrame = (frames - 1) % melFramesPerEncoderFrame + 1
+        return frames - max(0, inLastEncoderFrame - 6)
     }
 
     /// NeMo `normalize_batch(..., normalize_type="per_feature")`: for each mel bin,

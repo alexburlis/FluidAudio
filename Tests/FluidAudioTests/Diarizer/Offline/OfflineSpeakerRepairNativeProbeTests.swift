@@ -74,7 +74,9 @@ final class OfflineSpeakerRepairNativeProbeTests: XCTestCase {
                 "segments": segments(result.segments), "activitySegments": segments(result.speakerActivitySegments),
                 "nativeSwiftWaveformPipelineExecuted": true, "appIntegrationExecuted": false,
                 "embeddingCount": prepared.embeddingCount,
-                "trainingCount": prepared.componentTraining?.indices.count ?? 0,
+                "trainingCount": try prepared.features.speechComponentTraining(
+                    minimumActiveRatio: configuration.embedding.minActiveRatio
+                ).indices.count,
                 "timedRows": prepared.timedEmbeddings.map {
                     [
                         "chunk": $0.chunkIndex, "slot": $0.speakerIndex, "firstFrame": $0.startFrame,

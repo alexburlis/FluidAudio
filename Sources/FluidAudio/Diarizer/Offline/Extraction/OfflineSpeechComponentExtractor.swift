@@ -14,8 +14,6 @@ struct OfflineSpeechComponentExtractor {
         let activeFrames: [Int]
         let cleanMask: [Float]
         let sampleRange: Range<Int>
-        let cleanIntervals: [Range<Int>]
-        let trainingEligible: Bool
     }
 
     static func prepare(
@@ -123,8 +121,6 @@ struct OfflineSpeechComponentExtractor {
         let plda = PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi)
         let scaledRho = try await plda.transform(rawEmbeddings)
         var timed: [TimedEmbedding] = []
-        var training: [Int] = []
-        var intervals: [[Range<Int>]] = []
         for (index, component) in validComponents.enumerated() {
             guard let firstFrame = component.activeFrames.first,
                 let lastFrame = component.activeFrames.last
@@ -135,7 +131,7 @@ struct OfflineSpeechComponentExtractor {
             var sum: Float = 0
             vDSP_svesq(raw, 1, &sum, vDSP_Length(raw.count))
             let magnitude = max(sqrt(sum), 1e-4)
-            let rho = zip(scaledRho[index], models.pldaPsi).map { $0 / sqrt($1) }
+            let rho = scaledRho[index]
             guard rho.allSatisfy(\.isFinite) else {
                 throw OfflineDiarizationError.processingFailed("Component PLDA returned non-finite features")
             }
@@ -148,34 +144,19 @@ struct OfflineSpeechComponentExtractor {
                     endTime: Double(component.sampleRange.upperBound) / 16_000,
                     embedding256: raw.map { $0 / magnitude }, rho128: rho
                 ))
-            if component.trainingEligible {
-                training.append(index)
-                intervals.append(component.cleanIntervals)
-            }
         }
-        // With no long clean turn, retain the existing manager's finite-vector
-        // fallback instead of declaring real short speech to be silence.
-        if training.isEmpty {
-            training = Array(timed.indices)
-            intervals = validComponents.map(\.cleanIntervals)
-        }
-        return PreparedDiarization(
-            audioSource: audioSource,
+        let features = DiarizationFeatures(
+            configurationKey: DiarizationFeatures.configurationKey(for: config),
             segmentation: SegmentationOutput(
                 logProbs: [], speakerWeights: weights, numChunks: segmentation.numChunks,
                 numFrames: 589, numSpeakers: slotCount, chunkOffsets: segmentation.chunkOffsets,
                 frameDuration: segmentation.frameDuration
-            ),
-            timedEmbeddings: timed, audioLoadingSeconds: audioLoadingSeconds,
+            ), timedEmbeddings: timed)
+        return PreparedDiarization(
+            audioSource: audioSource, features: features, audioLoadingSeconds: audioLoadingSeconds,
             segmentationSeconds: segmentationSeconds,
-            // Embedding overlaps segmentation: this is the time it still ran after segmentation
-            // ended, so the stages still add up to the wall time.
             embeddingExtractionSeconds: Date().timeIntervalSince(produced.end),
-            prepareWallSeconds: Date().timeIntervalSince(start),
-            componentTraining: SpeechComponentTraining(
-                indices: training, cleanIntervals: intervals,
-                minimumSharedSamples: Int(ceil(Double(config.embedding.minimumActiveRatio) * 589)) * 270
-            )
+            prepareWallSeconds: Date().timeIntervalSince(start)
         )
     }
 
@@ -304,21 +285,10 @@ struct OfflineSpeechComponentExtractor {
                     throw OfflineDiarizationError.processingFailed("Speech component has no activity")
                 }
                 let mask: [Float] = (first...last).map { clean[$0] ? masks[$0][local] : 0 }
-                var cleanRanges: [Range<Int>] = []
-                for frame in first...last where clean[frame] && masks[frame][local] > 0 {
-                    let range = (offset + frame * 270)..<(offset + (frame + 1) * 270)
-                    if let previous = cleanRanges.last, previous.upperBound == range.lowerBound {
-                        cleanRanges[cleanRanges.count - 1] = previous.lowerBound..<range.upperBound
-                    } else {
-                        cleanRanges.append(range)
-                    }
-                }
                 components.append(
                     Component(
                         chunk: chunk, slot: slot, activeFrames: active, cleanMask: mask,
-                        sampleRange: (offset + first * 270)..<(offset + (last + 1) * 270),
-                        cleanIntervals: cleanRanges,
-                        trainingEligible: mask.reduce(0, +) >= config.embedding.minimumActiveRatio * 589
+                        sampleRange: (offset + first * 270)..<(offset + (last + 1) * 270)
                     ))
                 slot += 1
             }

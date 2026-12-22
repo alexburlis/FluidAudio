@@ -19,6 +19,8 @@ public struct VocabularyRescorer: Sendable {
     let debugMode: Bool
     let normalizedTermForms: [TermFormKey: [NormalizedForm]]
     let vocabularyNormalizedSet: Set<String>
+    /// Each term's `neverReplace` entries, by lowercased term text (`prepareNeverReplaceForms`).
+    let neverReplaceForms: [String: [String]]
 
     struct TermFormKey: Hashable, Sendable {
         let text: String
@@ -263,6 +265,7 @@ public struct VocabularyRescorer: Sendable {
         self.normalizedTermForms = formsByText
         self.vocabularyNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
         self.acousticRescueBlankId = spotter?.blankId ?? acousticRescueBlankId
+        self.neverReplaceForms = Self.prepareNeverReplaceForms(for: vocabulary)
         self.vocabulary = vocabulary
         self.config = config
         self.ctcTokenizer = ctcTokenizer
@@ -545,7 +548,8 @@ public struct VocabularyRescorer: Sendable {
             }
             wordEnd = timing.endTime
             wordTokenEnd = tokenIndex + 1
-            if token.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) {
+            // A closure: `contains(where: CharacterSet.alphanumerics.contains)` is miscompiled by Swift 6.4 `-O`.
+            if token.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) {
                 wordMinConfidence = min(wordMinConfidence, timing.confidence)
             }
         }

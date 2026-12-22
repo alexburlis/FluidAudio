@@ -531,6 +531,20 @@ Nothing transcribable is excluded: the trim threshold is the same
 below-any-real-speech floor the repair gate uses. A final chunk whose
 remaining audio is entirely sub-floor is skipped outright.
 
+Ending short of EOF does not make it an interior window: the window whose
+default span reaches EOF is the last one (`isFinalWindow`), decodes with
+the last-window pending-token flush, and ends the plan. Until issue #1270
+the planner tested the backfilled span against EOF instead, so audio ending
+in digital zeros (system audio between turns) planned the window that ends
+the speech as an interior one, with no quiet tail for the interior flush
+(next section) to find, and the final sentence lost its mark. Measured on
+75 multi-window clips with 0.1–3 s of zeros appended, texts ending with no
+mark went from 13–18 to 2–5 per tail length on v3 and from 22–31 to 3–4 on
+Ultra, the level of the same clips without a tail. The window keeps its
+audio: its span ends on the frame grid just past the speech end, a full
+window. Cutting it at the speech end itself, a partial frame shorter,
+flipped one window into an all-caps decode.
+
 Files shorter than one window are unaffected: they are the whole-file
 single-chunk decode, where padding is unavoidable (and harmless — the
 window is the file).
@@ -813,9 +827,22 @@ window:
   seam-drop class the pass was built for and validated on, in the original
   order: cold-start **at the gap** (the decoder cold-starts directly on
   the dropped speech), then gap-centred.
+- **Retry windows.** Whether a window decodes a span or blanks it turns on
+  the exact cut (#909). A gap of 1.5 s or more that every placement above
+  leaves empty is tried again with 0.24 s and 1.04 s either side
+  (`seamGapRetryPadSeconds`). In #1250 a 14.8 s span was blank at 0, 0.4,
+  0.56 and 0.8 s of padding and decoded in full at 0.24 and 1.04 s.
+- **File edges.** On the v3 family the span before the first word (#1056)
+  and the one after the last (#1250) are gaps too. The trailing span ends
+  at the last speech-bearing frame (`speechEndSamples()`), and its windows
+  start just before it, with one more over its last half window when the
+  span is longer than the model window (`trailingGapProbePlacements`).
 - A gap inside a word — between the pieces of "1929" spoken as "mille
   novecento … ventinove", or before a lone apostrophe — is skipped: there
-  is nothing to splice there.
+  is nothing to splice there. A punctuation mark that trails by 1.5 s or
+  more is not part of the word before it; it closed a phrase that was
+  dropped (`"night." … ","`, #1250). That gap is probed, and the mark then
+  closes the recovered run (`canSpliceBefore`).
 - Without word boundaries (`tdtJa`'s unspaced vocabulary) a gap inside a
   word can't be told apart, and the short-window probes spliced re-heard
   neighbour text back in ("モデルモデル"). Those vocabularies probe only gaps
@@ -841,6 +868,9 @@ window:
   bit."), which a per-token floor would throw away whole.
 - The scan iterates (max 3 rounds) so a partial recovery's residual gap
   gets its own probe; a probed-gap memo prevents re-probing silent pauses.
+  The memo holds both ends of a gap: when a probe recovers only the back
+  half, the front keeps its start but has a new end, and is probed again
+  (#1250).
   The probe budget (`maxSeamGapRepairs`) scales with the audio — 12 per
   minute, at least 32 — since gap-heavy speech (Italian oral history: ~8
   speech-bearing gaps per minute) legitimately needs far more than a flat

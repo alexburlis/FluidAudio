@@ -25,9 +25,10 @@ public enum Repo: String, CaseIterable, Sendable {
     /// five-value weights as a sparsity mask plus fp16 palettes (321 MB,
     /// iOS 18+). Loaded through `AsrModelVersion.phonon2`.
     case phonon2 = "FluidInference/phonon-2-coreml"
-    /// Phonon-2.5 multilingual, dense LUT3 encoder for CPU/GPU execution.
-    /// Published conversion and validation: FluidInference/mobius#113.
-    case phonon25 = "Muesli-HQ/phonon-2.5-coreml"
+    /// Phonon-2.5 multilingual. The encoder uses the sparse five-value layout with
+    /// silu/sigmoid in exact exp form, so it runs on the Neural Engine with transcripts
+    /// identical to the GPU build. Conversion: FluidInference/mobius#113 plus `--exact-sigmoid`.
+    case phonon25 = "ferdinandl007/phonon-2.5-ane-coreml"
     /// Underdog Bark 3.0 (Conway Research): post-training of parakeet-tdt-0.6b-v3
     /// (via moondream/parakeet-ultra), English, verbatim. Same tokenizer, window and
     /// decoder/joint contract as v3; the encoder keeps the checkpoint's exact
@@ -106,6 +107,15 @@ public enum Repo: String, CaseIterable, Sendable {
     case multilingualG2p = "FluidInference/charsiu-g2p-byt5-coreml"
     case parakeetTdtCtc110m = "FluidInference/parakeet-tdt-ctc-110m-coreml"
     case cohereTranscribeCoreml = "FluidInference/cohere-transcribe-03-2026-coreml/q8"
+    /// Cohere Transcribe 2.0 Nano (450M, 14 languages, language detection,
+    /// verbatim/clean modes): INT8 encoder + FP16 static cache-external decoder
+    /// under the same file names as the 03-2026 repo, so `CoherePipeline`
+    /// loads both. See ASR/Cohere.
+    case cohereTranscribe2NanoCoreml = "FluidInference/cohere-transcribe-2.0-nano-coreml/q8"
+    /// Cohere Transcribe 2.0 (the 03-2026-sized sibling of the Nano). FP16
+    /// only: its weights do not survive INT8 quantization (per-channel or
+    /// blockwise), unlike the Nano's.
+    case cohereTranscribe2Coreml = "FluidInference/cohere-transcribe-2.0-coreml/f16"
     /// Canary-1B-v2 (NVIDIA) — attention encoder-decoder (AED) ASR, 25 European
     /// languages, 16384-token SentencePiece BPE. 4-stage CoreML pipeline:
     /// fp32/CPU preprocessor (waveform→mel) + FastConformer encoder + autoregressive
@@ -154,6 +164,15 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `v1.2/<int8|fp32>/`, same file names, plus a `voice` input.
     case paradeeV12Int8 = "FluidInference/paradee-8m-coreml/v1.2/int8"
     case paradeeV12Fp32 = "FluidInference/paradee-8m-coreml/v1.2/fp32"
+    /// Paradee-8M v1.3: v1.2's graphs with eight voices (adds Hindi `hf_alpha`,
+    /// `hm_omega`, French `ff_siwis`, Spanish `em_alex`). `v1.3/<int8|fp32>/`,
+    /// same file names as v1.2 (FluidAudio #1159).
+    case paradeeV13Int8 = "FluidInference/paradee-8m-coreml/v1.3/int8"
+    case paradeeV13Fp32 = "FluidInference/paradee-8m-coreml/v1.3/fp32"
+    /// Paradee's eSpeak-free G2P (upstream package 1.3.1): `ParadeeG2P.mlmodelc`
+    /// + `paradee_g2p.json` in `v1.3/g2p/`, shared by both v1.3 variants
+    /// (FluidAudio #1159).
+    case paradeeV13G2P = "FluidInference/paradee-8m-coreml/v1.3/g2p"
     /// Chatterbox Multilingual (ResembleAI, 23 languages, **beta**) — T3 Llama-520M
     /// AR speech-token generator (CFG batch 2, MLState KV decode) + S3Gen
     /// flow-matching mel decoder + HiFT vocoder. Repo root holds the
@@ -266,6 +285,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "parakeet-tdt-ctc-110m-coreml"
         case .cohereTranscribeCoreml:
             return "cohere-transcribe-03-2026-coreml/q8"
+        case .cohereTranscribe2NanoCoreml:
+            return "cohere-transcribe-2.0-nano-coreml/q8"
+        case .cohereTranscribe2Coreml:
+            return "cohere-transcribe-2.0-coreml/f16"
         case .nemotronUnified:
             return "nemotron-labs-unified-asr-0.6b-coreml/coreml"
         case .canary1bV2:
@@ -288,6 +311,12 @@ public enum Repo: String, CaseIterable, Sendable {
             return "paradee-8m-coreml/v1.2/int8"
         case .paradeeV12Fp32:
             return "paradee-8m-coreml/v1.2/fp32"
+        case .paradeeV13Int8:
+            return "paradee-8m-coreml/v1.3/int8"
+        case .paradeeV13Fp32:
+            return "paradee-8m-coreml/v1.3/fp32"
+        case .paradeeV13G2P:
+            return "paradee-8m-coreml/v1.3/g2p"
         }
     }
 
@@ -314,13 +343,18 @@ public enum Repo: String, CaseIterable, Sendable {
             return "FluidInference/parakeet-tdt-ctc-110m-coreml"
         case .cohereTranscribeCoreml:
             return "FluidInference/cohere-transcribe-03-2026-coreml"
+        case .cohereTranscribe2NanoCoreml:
+            return "FluidInference/cohere-transcribe-2.0-nano-coreml"
+        case .cohereTranscribe2Coreml:
+            return "FluidInference/cohere-transcribe-2.0-coreml"
         case .nemotronUnified:
             return "FluidInference/nemotron-labs-unified-asr-0.6b-coreml"
         case .styletts2:
             return "FluidInference/StyleTTS-2-coreml"
         case .inflectMicro, .inflectNano:
             return "FluidInference/inflect-v2-coreml"
-        case .paradeeInt8, .paradeeFp32, .paradeeV12Int8, .paradeeV12Fp32:
+        case .paradeeInt8, .paradeeFp32, .paradeeV12Int8, .paradeeV12Fp32, .paradeeV13Int8, .paradeeV13Fp32,
+            .paradeeV13G2P:
             return "FluidInference/paradee-8m-coreml"
         case .bark3, .bark3Clean:
             return "FluidInference/bark-3.0-coreml"
@@ -342,7 +376,7 @@ public enum Repo: String, CaseIterable, Sendable {
         case .diarizer:
             return "df2625ac79a7ac6b65ad868fee6d80f320da4232"
         case .phonon25:
-            return "a042ef89966d289df295709b58ffdabb50bd2510"
+            return "a3de99843d5a0c69ea83ba83aa2ff60f28783da8"
         default:
             return "main"
         }
@@ -377,8 +411,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "optimized/dih2"
         case .lseendDihard3:
             return "optimized/dih3"
-        case .cohereTranscribeCoreml:
+        case .cohereTranscribeCoreml, .cohereTranscribe2NanoCoreml:
             return "q8"
+        case .cohereTranscribe2Coreml:
+            return "f16"
         case .nemotronUnified:
             return "coreml"
         case .styletts2:
@@ -399,6 +435,12 @@ public enum Repo: String, CaseIterable, Sendable {
             return "v1.2/int8"
         case .paradeeV12Fp32:
             return "v1.2/fp32"
+        case .paradeeV13Int8:
+            return "v1.3/int8"
+        case .paradeeV13Fp32:
+            return "v1.3/fp32"
+        case .paradeeV13G2P:
+            return "v1.3/g2p"
         default:
             return nil
         }
@@ -420,9 +462,14 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `KokoroAneResourceDownloader.ensureLexiconCache` /
     /// `ensureEnglishLexicon` instead, so a bare `ModelHub.download(.kokoro)`
     /// no longer leaves `us_lexicon_cache.json` in the cache.
+    ///
+    /// Supertonic-3 opts out too (#1191): its repo root has both `Config.json`
+    /// and `config.json`, which collide on a case-insensitive volume (macOS,
+    /// the iOS Simulator) and fail the download. The two root files it reads,
+    /// `tts.json` and `unicode_indexer.json`, are in its required files.
     var sweepsRootMetadata: Bool {
         switch self {
-        case .kokoro:
+        case .kokoro, .supertonic3:
             return false
         default:
             return true
@@ -474,6 +521,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "ls-eend/dih3"
         case .cohereTranscribeCoreml:
             return "cohere-transcribe/q8"
+        case .cohereTranscribe2NanoCoreml:
+            return "cohere-transcribe-2.0-nano/q8"
+        case .cohereTranscribe2Coreml:
+            return "cohere-transcribe-2.0/f16"
         case .nemotronUnified:
             return "nemotron-labs-unified-asr/coreml"
         case .styletts2:
@@ -497,6 +548,12 @@ public enum Repo: String, CaseIterable, Sendable {
             return "paradee-8m-coreml/v1.2/int8"
         case .paradeeV12Fp32:
             return "paradee-8m-coreml/v1.2/fp32"
+        case .paradeeV13Int8:
+            return "paradee-8m-coreml/v1.3/int8"
+        case .paradeeV13Fp32:
+            return "paradee-8m-coreml/v1.3/fp32"
+        case .paradeeV13G2P:
+            return "paradee-8m-coreml/v1.3/g2p"
         default:
             return name.replacingOccurrences(of: "-coreml", with: "")
         }
@@ -505,6 +562,8 @@ public enum Repo: String, CaseIterable, Sendable {
 
 /// Encoder precision for the v3 Parakeet TDT 0.6B encoder.
 public enum ParakeetEncoderPrecision: String, Sendable, CaseIterable {
+    /// Historical name: loads the original 6-bit-LUT palettized `Encoder.mlmodelc`,
+    /// not int8 weights. For the per-channel int8 encoder use `.int8V2`.
     case int8
     /// Opt-in int8 per-channel linear re-quantization of the v3 encoder
     /// (`Encoder_v2.mlmodelc`, 568M vs 425M). Avoids token corruption the
@@ -851,7 +910,7 @@ public enum ModelNames {
     }
 
     /// Paraformer-large (zh) model names. 4 CoreML stages + host CIF:
-    ///   Preprocessor (fp32/CPU): waveform -> 560-d LFR features
+    ///   Preprocessor (fp32; GPU on macOS, CPU elsewhere): waveform -> 560-d LFR features
     ///   Encoder (fp16/ANE): SANM encoder (enumerated buckets)
     ///   CifAlphas (fp16/ANE): enc_out -> per-frame alphas (host does integrate-and-fire)
     ///   Decoder (fp16/ANE): parallel decoder -> token logits
@@ -997,6 +1056,18 @@ public enum ModelNames {
         // Encoder in subdirectory (int8 quantized only)
         public static let encoderInt8File = "encoder/encoder_int8.mlmodelc"
 
+        /// `encoder_int8.mlmodelc` with the conv-cache slice of a concat
+        /// rewritten so the M2 Neural Engine compiles it; the original makes
+        /// Core ML run the encoder on the CPU there (issue #1170, the English
+        /// counterpart of #1141). Same weights, inputs and outputs,
+        /// byte-identical results. Published per tier in `encoder-v2/<tier>ms/`,
+        /// outside the tier folders (releases up to 0.15.5 download every
+        /// `.bin` in a tier folder), stored next to ``encoderInt8File`` and
+        /// loaded in its place when a model directory has it.
+        public static let encoderV2File = "encoder/encoder_int8_v2.mlmodelc"
+
+        static func encoderV2Subdirectory(chunkMs: Int) -> String { "encoder-v2/\(chunkMs)ms" }
+
         public static let requiredModels: Set<String> = [
             preprocessorFile,
             encoderInt8File,
@@ -1006,6 +1077,14 @@ public enum ModelNames {
             tokenizer,
             metadata,
         ]
+
+        /// Repo-download variant without ``encoderInt8File``, for
+        /// `StreamingNemotronAsrManager`, which fetches ``encoderV2File`` itself.
+        static let withoutEncoderVariant = "without-encoder"
+
+        static func requiredModels(variant: String?) -> Set<String> {
+            variant == withoutEncoderVariant ? requiredModels.subtracting([encoderInt8File]) : requiredModels
+        }
     }
 
     /// Parakeet Unified 0.6B (FastConformer-RNNT) model names.
@@ -1697,13 +1776,20 @@ public enum ModelNames {
 
     /// Paradee-8M model names. File names match
     /// `FluidInference/paradee-8m-coreml/<int8|fp32>/` (v1.0) and
-    /// `FluidInference/paradee-8m-coreml/v1.2/<int8|fp32>/`.
+    /// `FluidInference/paradee-8m-coreml/v1.<2|3>/<int8|fp32>/`.
     public enum Paradee {
         public static let textFile = "ParadeeText.mlmodelc"
         public static let acousticFile = "ParadeeAcoustic.mlmodelc"
         public static let vocabFile = "vocab.json"
 
         public static let requiredModels: Set<String> = [textFile, acousticFile, vocabFile]
+
+        /// eSpeak-free G2P in `v1.3/g2p/` (FluidAudio #1159): the CTC model and
+        /// its symbol tables, word lists and number pieces.
+        public static let g2pFile = "ParadeeG2P.mlmodelc"
+        public static let g2pDataFile = "paradee_g2p.json"
+
+        public static let g2pRequiredModels: Set<String> = [g2pFile, g2pDataFile]
     }
 
     /// LuxTTS (ZipVoice-Distill) model names. The HF repo publishes the same
@@ -1790,8 +1876,11 @@ public enum ModelNames {
 
     /// Cohere Transcribe model names
     /// Encoder-decoder ASR with 14-language support (35-second window architecture).
+    /// The 03-2026, 2.0 Nano and 2.0 repos all ship these file names; the
+    /// checkpoint is told apart by `CohereAsrConfig.Model`, and the runtime
+    /// reads layer and KV-head counts from the decoder's inputs.
     ///
-    /// Two decoder variants are published:
+    /// Three decoder variants are published for 03-2026 (2.0 ships v3 only):
     ///   - `decoderCacheExternal` (v1) — FP16, dynamic `attention_mask`
     ///     (`RangeDim(1, 108)`). CPU/GPU only — dynamic shapes block ANE.
     ///   - `decoderCacheExternalV2` — FP32, fixed `attention_mask` shape
@@ -1804,15 +1893,52 @@ public enum ModelNames {
     ///     `k_cache_0` shape, so all three variants load with the same code.
     public enum CohereTranscribe {
         public static let encoder = "cohere_encoder"
+        /// 2.0 repos only: the encoder with two extra outputs, the block states
+        /// the word timestamp and word boundary heads read
+        /// (`word_timestamp_states`, `word_boundary_states`). Its
+        /// `hidden_states` output is identical to `cohere_encoder`'s, so the
+        /// pipeline decodes from either.
+        public static let encoderV2 = "cohere_encoder_v2"
+        /// 2.0 repos only: `cohere_encoder_v2` re-exported with the RMSNorm
+        /// squares as `x * x` and integer frame counts. The fp16 `pow(x, 2)`
+        /// returns 1.0 for small inputs on some Neural Engines (M2 Pro,
+        /// macOS 15.6) and made the earlier exports decode garbage there
+        /// (#1242). Same outputs, same weights.
+        public static let encoderV3 = "cohere_encoder_v3"
         public static let decoderCacheExternal = "cohere_decoder_cache_external"
         public static let decoderCacheExternalV2 = "cohere_decoder_cache_external_v2"
         public static let decoderCacheExternalV3 = "cohere_decoder_cache_external_v3"
+        /// 2.0 repos only: the v3 decoder re-exported with `x * x` squares (#1242).
+        public static let decoderCacheExternalV4 = "cohere_decoder_cache_external_v4"
+        /// 2.0 repos only: the v4 decoder step with the cross-attention K/V as
+        /// inputs (`cross_k_N` / `cross_v_N`) instead of projected from
+        /// `encoder_hidden_states` on every step (#1237).
+        public static let decoderCacheExternalV5 = "cohere_decoder_cache_external_v5"
+        /// 2.0 Nano `q8` only: the v5 decoder with per-channel INT8 weights in
+        /// every matrix (half the download; same interface and inputs, #1237).
+        public static let decoderCacheExternalV5Int8 = "cohere_decoder_cache_external_v5_int8"
+        /// 2.0 repos only: each decoder layer's cross-attention K/V for one
+        /// window's encoder states, computed once per window for the v5 decoder (#1237).
+        public static let crossKV = "cohere_cross_kv"
+        /// 2.0 repos only: the FP32 word timestamp (CTC, 80 ms) and word
+        /// boundary (10 ms) heads. See Documentation/ASR/Cohere.md, "Word timestamps".
+        public static let alignmentHead = "cohere_alignment_head"
         public static let vocab = "vocab.json"
+        /// 2.0 repos only: the upstream `alignment_tokenizer/tokenizer.json`
+        /// (BPE over casefolded text, 14,965 CTC classes with the blank last).
+        public static let alignmentTokenizer = "alignment_tokenizer.json"
 
         public static let encoderCompiledFile = encoder + ".mlmodelc"
+        public static let encoderV2CompiledFile = encoderV2 + ".mlmodelc"
+        public static let encoderV3CompiledFile = encoderV3 + ".mlmodelc"
         public static let decoderCacheExternalCompiledFile = decoderCacheExternal + ".mlmodelc"
         public static let decoderCacheExternalV2CompiledFile = decoderCacheExternalV2 + ".mlmodelc"
         public static let decoderCacheExternalV3CompiledFile = decoderCacheExternalV3 + ".mlmodelc"
+        public static let decoderCacheExternalV4CompiledFile = decoderCacheExternalV4 + ".mlmodelc"
+        public static let decoderCacheExternalV5CompiledFile = decoderCacheExternalV5 + ".mlmodelc"
+        public static let decoderCacheExternalV5Int8CompiledFile = decoderCacheExternalV5Int8 + ".mlmodelc"
+        public static let crossKVCompiledFile = crossKV + ".mlmodelc"
+        public static let alignmentHeadCompiledFile = alignmentHead + ".mlmodelc"
 
         /// Default required set — ships the 256-slot static v3 decoder.
         public static let requiredModels: Set<String> = [
@@ -1820,6 +1946,27 @@ public enum ModelNames {
             decoderCacheExternalV3CompiledFile,
             vocab,
         ]
+
+        /// Cohere Transcribe 2.0 and 2.0 Nano: the `x * x` encoder that also
+        /// returns the alignment states, the v5 decoder with its cross-attention
+        /// K/V model, and the word timestamp heads with their tokenizer
+        /// (#1237, #1242). `CoherePipeline.loadModels` falls back to the
+        /// earlier files when these are absent.
+        public static let requiredModelsWithWordTimestamps: Set<String> = [
+            encoderV3CompiledFile,
+            decoderCacheExternalV5CompiledFile,
+            crossKVCompiledFile,
+            vocab,
+            alignmentHeadCompiledFile,
+            alignmentTokenizer,
+        ]
+
+        /// Cohere Transcribe 2.0 Nano `q8`: `requiredModelsWithWordTimestamps`
+        /// with the INT8 v5 decoder in place of the FP16 one (#1237).
+        public static let requiredModelsNanoWithWordTimestamps: Set<String> =
+            requiredModelsWithWordTimestamps
+            .subtracting([decoderCacheExternalV5CompiledFile])
+            .union([decoderCacheExternalV5Int8CompiledFile])
 
         /// 108-slot static v2 decoder set (pre-v3).
         public static let requiredModelsV2: Set<String> = [
@@ -1869,9 +2016,12 @@ public enum ModelNames {
         // re-download. See mobius laishere-coreml docs/trials-and-errors.md.
         public static let noise = "KokoroNoise_v2.mlmodelc"
         public static let vocoder = "KokoroVocoder.mlmodelc"
-        // Opt-in v2 (`KokoroAneVocoderPrecision.float32`): fp32 compute. The fp16
-        // Core ML CPU path on SME chips (A19 Pro, A20, M5) corrupts the first
-        // ~1 s of long utterances (robotic onset). See issue #1135.
+        // v2: fp32 compute. The fp16 Core ML CPU path on SME chips (A19 Pro, A20,
+        // M5) corrupts the first ~1 s of long utterances (robotic onset). Run by
+        // default for passes of `KokoroAneVocoderPrecision.float32Frames` (640)
+        // acoustic frames or more whenever the Vocoder's route runs on that path
+        // (`.automatic`, loaded by the first such pass); `.float16` opts out.
+        // Fetched on top of `requiredModels`, not part of them. See issue #1135.
         public static let vocoderFloat32 = "KokoroVocoder_v2.mlmodelc"
         // v2: COLA-normalized iSTFT deconv weights (raw output was exactly 1.5x
         // the PyTorch reference). Renamed (not overwritten) so cached clients
@@ -2071,7 +2221,7 @@ public enum ModelNames {
         case .parakeetEou160, .parakeetEou320, .parakeetEou1280:
             return ModelNames.ParakeetEOU.requiredModels
         case .nemotronStreaming2240, .nemotronStreaming1120, .nemotronStreaming560:
-            return ModelNames.NemotronStreaming.requiredModels
+            return ModelNames.NemotronStreaming.requiredModels(variant: variant)
         case .parakeetUnified:
             // Variants: nil/"fp16" (streaming), "offline"/"offline-fp16" (batch).
             return ModelNames.ParakeetUnified.requiredModels(variant: variant)
@@ -2116,6 +2266,21 @@ public enum ModelNames {
             return ModelNames.LSEEND.requiredModels
         case .multilingualG2p:
             return ModelNames.MultilingualG2P.requiredModels
+        case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
+            // The 2.0 repos publish the static decoders only; there is no
+            // v1/v2 variant to select. Nano's q8 folder also has the INT8 v5
+            // decoder (#1237).
+            let withWordTimestamps =
+                repo == .cohereTranscribe2NanoCoreml
+                ? ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
+                : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+            // "base" skips only the word timestamp head and its tokenizer, so it
+            // gets the same encoder and decoder as the default set (#1272).
+            guard variant == "base" else { return withWordTimestamps }
+            return withWordTimestamps.subtracting([
+                ModelNames.CohereTranscribe.alignmentHeadCompiledFile,
+                ModelNames.CohereTranscribe.alignmentTokenizer,
+            ])
         case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2
@@ -2157,8 +2322,10 @@ public enum ModelNames {
             return ModelNames.LuxTts.requiredFiles(variant: variant)
         case .inflectMicro, .inflectNano:
             return ModelNames.Inflect.requiredModels
-        case .paradeeInt8, .paradeeFp32, .paradeeV12Int8, .paradeeV12Fp32:
+        case .paradeeInt8, .paradeeFp32, .paradeeV12Int8, .paradeeV12Fp32, .paradeeV13Int8, .paradeeV13Fp32:
             return ModelNames.Paradee.requiredModels
+        case .paradeeV13G2P:
+            return ModelNames.Paradee.g2pRequiredModels
         }
     }
 }

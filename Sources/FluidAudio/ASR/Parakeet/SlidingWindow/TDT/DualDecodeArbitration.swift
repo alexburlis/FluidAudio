@@ -468,8 +468,12 @@ extension ChunkProcessor {
         let isLastChunk = candidateEnd >= speechEndSamples
         let chunkEnd = isLastChunk ? speechEndSamples : candidateEnd
         // The final window's audio stops at the last speech-bearing frame —
-        // a window ending inside a dead-silence run decodes degenerately.
-        let audioEnd = isLastChunk ? min(chunkEnd, speechEndSamples) : chunkEnd
+        // a window ending inside a dead-silence run decodes degenerately. A
+        // backfilled span already ends there, on the frame grid.
+        let audioEnd =
+            isLastChunk
+            ? Self.endOfSpeechFrame(contentEnd: chunkEnd, candidateEnd: candidateEnd, totalSamples: totalSamples)
+            : chunkEnd
         return DualWindowLayout(
             chunkStart: chunkStart, warmupSamples: warmupSamples, isLastChunk: isLastChunk,
             chunkEnd: chunkEnd, audioEnd: audioEnd)

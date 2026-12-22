@@ -72,6 +72,40 @@ enum KokoroAneV3Arrays {
         return arr
     }
 
+    /// Build a Float16 MLMultiArray from the fp16 bit patterns ``float16Bits(_:)`` read, bit for bit.
+    static func float16Array(shape: [Int], bits: [UInt16]) throws -> MLMultiArray {
+        let total = shape.reduce(1, *)
+        precondition(bits.count == total, "float16Array: shape \(shape) (\(total)) ≠ bits.count \(bits.count)")
+        let arr = try KokoroAneArrays.makeArray(shape: shape, dataType: .float16)
+        bits.withUnsafeBufferPointer { source in
+            guard let sourceBase = source.baseAddress else { return }
+            arr.dataPointer.bindMemory(to: UInt16.self, capacity: total).update(from: sourceBase, count: total)
+        }
+        return arr
+    }
+
+    /// The fp16 bit patterns of an array, flat and row-major, so the array can travel between tasks
+    /// as a value and be rebuilt with ``float16Array(shape:bits:)``. A source of another element type
+    /// is converted to fp16 first.
+    static func float16Bits(_ array: MLMultiArray) -> [UInt16] {
+        let count = array.count
+        if array.dataType == .float16, isContiguous(array) {
+            let p = array.dataPointer.bindMemory(to: UInt16.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: p, count: count))
+        }
+        var bits = [UInt16](repeating: 0, count: count)
+        let floats = readFloats(array)
+        bits.withUnsafeMutableBufferPointer { destination in
+            floats.withUnsafeBufferPointer { source in
+                guard let destinationBase = destination.baseAddress, let sourceBase = source.baseAddress else {
+                    return
+                }
+                convertF32toF16(src: sourceBase, dst: destinationBase, count: count)
+            }
+        }
+        return bits
+    }
+
     /// Build a Float16 MLMultiArray, copying from a Float16-backed source array.
     static func float16Array(shape: [Int], from source: MLMultiArray) throws -> MLMultiArray {
         if !isContiguous(source) { return try float16Array(shape: shape, from: readFloats(source)) }
@@ -158,23 +192,7 @@ enum KokoroAneV3Arrays {
 
     /// Read a Float32 MLMultiArray output into a Swift `[Float]` (flat).
     static func readFloats(_ arr: MLMultiArray) -> [Float] {
-        if !isContiguous(arr) { return (0..<arr.count).map { arr[$0].floatValue } }
-        let count = arr.count
-        if arr.dataType == .float32 {
-            let p = arr.dataPointer.bindMemory(to: Float.self, capacity: count)
-            return Array(UnsafeBufferPointer(start: p, count: count))
-        }
-        if arr.dataType == .float16 {
-            let p = arr.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-            var out = [Float](repeating: 0, count: count)
-            out.withUnsafeMutableBufferPointer { outBuf in
-                guard let destinationBase = outBuf.baseAddress else { return }
-                convertF16toF32(src: p, dst: destinationBase, count: count)
-            }
-            return out
-        }
-        // Generic fallback.
-        return (0..<count).map { Float(truncating: arr[$0]) }
+        KokoroAneArrays.readFloats(arr)
     }
 }
 #endif
