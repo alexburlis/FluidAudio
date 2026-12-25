@@ -87,6 +87,16 @@ final class MLArrayCacheTests: XCTestCase {
 
         await cache.prewarm(shapes: shapes)
 
+        // Repeated manager creation must not grow an already warm pool.
+        let first = await cache.totalCachedCount
+        let firstBytes = await cache.totalCachedByteCount
+        await cache.prewarm(shapes: shapes)
+        let second = await cache.totalCachedCount
+        let secondBytes = await cache.totalCachedByteCount
+        XCTAssertEqual(first, 9)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(secondBytes, firstBytes)
+
         // Arrays should be available from cache
         for (shape, dataType) in shapes {
             do {
@@ -97,6 +107,12 @@ final class MLArrayCacheTests: XCTestCase {
                 XCTFail("Failed to get pre-warmed array: \(error)")
             }
         }
+
+        let borrowed = await cache.totalCachedCount
+        XCTAssertEqual(borrowed, first - shapes.count)
+        await cache.prewarm(shapes: shapes)
+        let refilled = await cache.totalCachedCount
+        XCTAssertEqual(refilled, first)
     }
 
     // MARK: - Clear Cache Tests

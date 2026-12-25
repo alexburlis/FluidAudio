@@ -90,7 +90,11 @@ actor MLArrayCache {
         guard !shapes.isEmpty, maxCacheSize > 0, maxCacheBytes > 0 else { return }
         let perShapeTarget = max(1, min(5, maxCacheSize / max(shapes.count, 1)))
         for (shape, dataType) in shapes {
-            for _ in 0..<perShapeTarget {
+            // Clones and recording snapshots share this pool. Fill only missing slots.
+            let key = CacheKey(shape: shape.map { $0.intValue }, dataType: dataType)
+            let available = cache[key]?.count ?? 0
+            guard available < perShapeTarget else { continue }
+            for _ in available..<perShapeTarget {
                 do {
                     let array = try ANEMemoryUtils.createAlignedArray(shape: shape, dataType: dataType)
                     returnArray(array)
@@ -124,7 +128,7 @@ actor MLArrayCache {
     }
 
     private func evictUntilCapacityAvailable(forIncomingBytes incomingBytes: Int) {
-        while (currentCount >= maxCacheSize || currentBytes + incomingBytes > maxCacheBytes),
+        while currentCount >= maxCacheSize || currentBytes + incomingBytes > maxCacheBytes,
             let oldestKey = lruOrder.first
         {
             guard var entries = cache[oldestKey], !entries.isEmpty else {
