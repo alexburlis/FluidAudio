@@ -234,16 +234,24 @@ extension VocabularyRescorer {
 
         // PASS 3: Greedily apply non-overlapping replacements
         var appliedCandidateIDs = Set<Int>()
-        for pending in arbitration.applied {
-            Self.applyReplacement(
-                result: pending.result,
-                candidate: pending.candidate,
-                modifiedWords: &modifiedWords,
-                replacedIndices: &replacedIndices,
-                replacements: &replacements
-            )
-            if let candidateID = pending.candidateID {
-                appliedCandidateIDs.insert(candidateID)
+        if candidateEvidence == nil {
+            for pending in arbitration.applied {
+                Self.applyReplacement(
+                    result: pending.result,
+                    candidate: pending.candidate,
+                    modifiedWords: &modifiedWords,
+                    replacedIndices: &replacedIndices,
+                    replacements: &replacements
+                )
+                if let candidateID = pending.candidateID {
+                    appliedCandidateIDs.insert(candidateID)
+                }
+            }
+        } else {
+            for pending in arbitration.applied {
+                if let candidateID = pending.candidateID {
+                    appliedCandidateIDs.insert(candidateID)
+                }
             }
         }
 
@@ -253,6 +261,7 @@ extension VocabularyRescorer {
                 appliedCandidateIDs: appliedCandidateIDs
             )
             candidateEvidence = collector
+            return RescoreOutput(text: collector.baseText, replacements: [], wasModified: false)
         }
 
         // Reconstruct transcript from modified words (filter empty strings from multi-word replacements)
@@ -1403,7 +1412,7 @@ extension VocabularyRescorer {
     /// (similarity is computed for ranking only — the gate is the
     /// CTC-vs-CTC comparison plus cbw boost performed by
     /// `evaluateCTCMatch`).
-    private func collectSpotterAnchoredCandidates(
+    func collectSpotterAnchoredCandidates(
         wordTimings: [WordTiming],
         logProbs: [[Float]],
         frameDuration: Double,

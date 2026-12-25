@@ -341,15 +341,38 @@ extension VocabularyRescorer {
         return replacement
     }
 
+    private static let similarityAllowedScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'-"))
+
     /// Normalize text for similarity checks: lowercase, collapse whitespace,
     /// and strip punctuation while preserving letters, numbers, apostrophes, and hyphens.
     static func normalizeForSimilarity(_ text: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'-"))
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(text.utf8.count)
+            var lastWasSpace = true
+            for raw in text.utf8 {
+                let b = (raw >= 65 && raw <= 90) ? raw &+ 32 : raw
+                if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 39 || b == 45 {
+                    bytes.append(b)
+                    lastWasSpace = false
+                } else if b == 32 || b == 9 || b == 10 {
+                    if !lastWasSpace && !bytes.isEmpty {
+                        bytes.append(32)
+                        lastWasSpace = true
+                    }
+                }
+            }
+            if bytes.last == 32 {
+                bytes.removeLast()
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
         var result = ""
         var lastWasSpace = true
 
         for scalar in text.lowercased().unicodeScalars {
-            if allowed.contains(scalar) {
+            if similarityAllowedScalars.contains(scalar) {
                 result.append(Character(scalar))
                 lastWasSpace = false
             } else if scalar == " " || scalar == "\t" || scalar == "\n" {
@@ -364,21 +387,93 @@ extension VocabularyRescorer {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Align the complete internal word sequence to one byte-exact occurrence in the untouched transcript.
-    ///
-    /// Each returned range is half-open in UTF-8 bytes. It excludes recognized quotation wrappers
-    /// and terminal punctuation while retaining technical boundary symbols such as `+`, `#`, `@`,
-    /// `$`, and a leading `.`. When a lexical boundary is ambiguous, the complete sequence is
-    /// absent, or more than one valid alignment exists, the affected range is `nil` rather than a
-    /// guess.
-    static func alignBaseWordsToUTF8Ranges(baseText: String, baseWords: [String]) -> [Range<Int>?] {
-        guard !baseWords.isEmpty else { return [] }
+    @inline(__always)
+    private static func utf8StartsWith(
+        _ textUTF8: String.UTF8View,
+        at start: String.UTF8View.Index,
+        prefix: String.UTF8View
+    ) -> Bool {
+        var i = start
+        var j = prefix.startIndex
+        let textEnd = textUTF8.endIndex
+        let prefixEnd = prefix.endIndex
+        while j < prefixEnd {
+            if i == textEnd || textUTF8[i] != prefix[j] { return false }
+            textUTF8.formIndex(after: &i)
+            prefix.formIndex(after: &j)
+        }
+        return true
+    }
+
+    /// Detailed alignment result exposing whether the match required backtracking.
+    static func alignBaseWordsToUTF8RangesDetailed(
+        baseText: String,
+        baseWords: [String]
+    ) -> (ranges: [Range<Int>?], wordEndUTF8Offsets: [Int]?, hasBranchPoints: Bool) {
+        guard !baseWords.isEmpty else { return ([], [], false) }
         guard baseWords.allSatisfy({ !$0.isEmpty }) else {
-            return Array(repeating: nil, count: baseWords.count)
+            return (Array(repeating: nil, count: baseWords.count), nil, true)
         }
 
-        // Iterative backtracking: recursion depth and per-level path copies scaled with word count (#961).
-        // A word may only start inside the delimiter run after the cursor, so each level has few candidates.
+        let textUTF8 = baseText.utf8
+        // Fast linear pass: if every word has exactly one match inside its delimiter run
+        // and the text ends with delimiters only, the alignment is provably unique.
+        var fastCursor = baseText.startIndex
+        var fastMatches: [Range<String.Index>] = []
+        fastMatches.reserveCapacity(baseWords.count)
+        var fastLinearOK = true
+
+        for word in baseWords {
+            let limit = baseText[fastCursor...].firstIndex(where: { !isInterWordDelimiter($0) }) ?? baseText.endIndex
+            let wordUTF8 = word.utf8
+            var matchCount = 0
+            var matchedStart: String.Index?
+            var pos = fastCursor
+            while true {
+                if pos < baseText.endIndex,
+                    let posUTF8 = pos.samePosition(in: textUTF8),
+                    utf8StartsWith(textUTF8, at: posUTF8, prefix: wordUTF8)
+                {
+                    matchCount += 1
+                    if matchCount == 1 {
+                        matchedStart = pos
+                    } else {
+                        break
+                    }
+                }
+                if pos >= limit { break }
+                pos = baseText.index(after: pos)
+            }
+            guard matchCount == 1, let start = matchedStart,
+                let startUTF8 = start.samePosition(in: textUTF8),
+                let endUTF8 = textUTF8.index(startUTF8, offsetBy: wordUTF8.count, limitedBy: textUTF8.endIndex),
+                let end = String.Index(endUTF8, within: baseText)
+            else {
+                fastLinearOK = false
+                break
+            }
+            fastMatches.append(start..<end)
+            fastCursor = end
+        }
+
+        if fastLinearOK {
+            let trailingLimit =
+                baseText[fastCursor...].firstIndex(where: { !isInterWordDelimiter($0) }) ?? baseText.endIndex
+            if trailingLimit == baseText.endIndex {
+                var ranges: [Range<Int>?] = []
+                var endOffsets: [Int] = []
+                ranges.reserveCapacity(fastMatches.count)
+                endOffsets.reserveCapacity(fastMatches.count)
+                for match in fastMatches {
+                    ranges.append(lexicalUTF8Range(for: match, in: baseText))
+                    let upperUTF8 = match.upperBound.samePosition(in: textUTF8) ?? textUTF8.endIndex
+                    endOffsets.append(textUTF8.distance(from: textUTF8.startIndex, to: upperUTF8))
+                }
+                return (ranges, endOffsets, false)
+            }
+        }
+
+        // Exact iterative backtracking fallback for ambiguous or multi-alignment inputs.
         struct State: Hashable {
             let wordIndex: Int
             let cursor: String.Index
@@ -428,24 +523,35 @@ extension VocabularyRescorer {
             }
             stack[stack.count - 1].next = start < top.limit ? baseText.index(after: start) : nil
 
+            let wordUTF8 = baseWords[wordIndex].utf8
             guard
-                let match = baseText.range(
-                    of: baseWords[wordIndex],
-                    options: [.literal, .anchored],
-                    range: start..<baseText.endIndex
-                ),
-                !deadStates.contains(State(wordIndex: wordIndex + 1, cursor: match.upperBound))
+                let startUTF8 = start.samePosition(in: textUTF8),
+                utf8StartsWith(textUTF8, at: startUTF8, prefix: wordUTF8),
+                let endUTF8 = textUTF8.index(startUTF8, offsetBy: wordUTF8.count, limitedBy: textUTF8.endIndex),
+                let matchEnd = String.Index(endUTF8, within: baseText),
+                !deadStates.contains(State(wordIndex: wordIndex + 1, cursor: matchEnd))
             else { continue }
 
-            path.append(match)
-            stack.append(frame(wordIndex: wordIndex + 1, cursor: match.upperBound))
+            path.append(start..<matchEnd)
+            stack.append(frame(wordIndex: wordIndex + 1, cursor: matchEnd))
         }
 
         guard alignmentCount == 1 else {
-            return Array(repeating: nil, count: baseWords.count)
+            return (Array(repeating: nil, count: baseWords.count), nil, true)
         }
 
-        return alignment.map { lexicalUTF8Range(for: $0, in: baseText) }
+        return (alignment.map { lexicalUTF8Range(for: $0, in: baseText) }, nil, true)
+    }
+
+    /// Align the complete internal word sequence to one byte-exact occurrence in the untouched transcript.
+    ///
+    /// Each returned range is half-open in UTF-8 bytes. It excludes recognized quotation wrappers
+    /// and terminal punctuation while retaining technical boundary symbols such as `+`, `#`, `@`,
+    /// `$`, and a leading `.`. When a lexical boundary is ambiguous, the complete sequence is
+    /// absent, or more than one valid alignment exists, the affected range is `nil` rather than a
+    /// guess.
+    static func alignBaseWordsToUTF8Ranges(baseText: String, baseWords: [String]) -> [Range<Int>?] {
+        alignBaseWordsToUTF8RangesDetailed(baseText: baseText, baseWords: baseWords).ranges
     }
 
     /// Build one candidate span from aligned source words and validate it against the evaluated phrase.
@@ -537,7 +643,7 @@ extension VocabularyRescorer {
         text.allSatisfy(isInterWordDelimiter)
     }
 
-    private static func isInterWordDelimiter(_ character: Character) -> Bool {
+    static func isInterWordDelimiter(_ character: Character) -> Bool {
         !character.isLetter && !character.isNumber
     }
 

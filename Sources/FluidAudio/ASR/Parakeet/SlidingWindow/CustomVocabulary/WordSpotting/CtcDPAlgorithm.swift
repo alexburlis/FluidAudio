@@ -19,7 +19,7 @@ enum CtcDPAlgorithm {
     // MARK: - Expanded symbol helpers
 
     /// Symbols on the blank-expanded CTC alignment graph.
-    private enum ExpandedSymbol {
+    fileprivate enum ExpandedSymbol {
         case blank
         case token(Int)
         case wildcard
@@ -242,6 +242,49 @@ enum CtcDPAlgorithm {
         return rawScore / Float(max(1, tokenCount))
     }
 
+    /// Reusable scratch buffers for allocation-free constrained CTC DP across candidates.
+    struct DPScratch {
+        fileprivate var expandedSymbols: [ExpandedSymbol] = []
+        var previousScores: [Float] = []
+        var currentScores: [Float] = []
+        var previousStarts: [Int] = []
+        var currentStarts: [Int] = []
+        var previousLastTokens: [Int] = []
+        var currentLastTokens: [Int] = []
+
+        init() {}
+
+        mutating func prepare(keywordTokens: [Int]) {
+            let neg = -Float.greatestFiniteMagnitude
+            let sLen = 2 * keywordTokens.count + 1
+            expandedSymbols.removeAll(keepingCapacity: true)
+            if expandedSymbols.capacity < sLen { expandedSymbols.reserveCapacity(sLen) }
+            for id in keywordTokens {
+                expandedSymbols.append(.blank)
+                expandedSymbols.append(id == wildcardTokenId ? .wildcard : .token(id))
+            }
+            expandedSymbols.append(.blank)
+
+            if previousScores.count < sLen {
+                previousScores = Array(repeating: neg, count: sLen)
+                currentScores = Array(repeating: neg, count: sLen)
+                previousStarts = Array(repeating: 0, count: sLen)
+                currentStarts = Array(repeating: 0, count: sLen)
+                previousLastTokens = Array(repeating: 0, count: sLen)
+                currentLastTokens = Array(repeating: 0, count: sLen)
+            } else {
+                for idx in 0..<sLen {
+                    previousScores[idx] = neg
+                    currentScores[idx] = neg
+                    previousStarts[idx] = 0
+                    currentStarts[idx] = 0
+                    previousLastTokens[idx] = 0
+                    currentLastTokens[idx] = 0
+                }
+            }
+        }
+    }
+
     // MARK: - Word Spotting
 
     /// Constrained CTC word spotting within a temporal window.
@@ -263,6 +306,26 @@ enum CtcDPAlgorithm {
         searchEndFrame: Int,
         blankId: Int = ContextBiasingConstants.defaultBlankId
     ) -> (score: Float, startFrame: Int, endFrame: Int) {
+        var scratch = DPScratch()
+        return ctcWordSpotConstrained(
+            logProbs: logProbs,
+            keywordTokens: keywordTokens,
+            searchStartFrame: searchStartFrame,
+            searchEndFrame: searchEndFrame,
+            blankId: blankId,
+            scratch: &scratch
+        )
+    }
+
+    /// Allocation-free constrained CTC word spotting reading `logProbs` directly by frame index.
+    static func ctcWordSpotConstrained(
+        logProbs: [[Float]],
+        keywordTokens: [Int],
+        searchStartFrame: Int,
+        searchEndFrame: Int,
+        blankId: Int = ContextBiasingConstants.defaultBlankId,
+        scratch: inout DPScratch
+    ) -> (score: Float, startFrame: Int, endFrame: Int) {
         let T = logProbs.count
         let N = keywordTokens.count
 
@@ -273,31 +336,109 @@ enum CtcDPAlgorithm {
             return (-Float.infinity, clampedStart, clampedStart)
         }
 
-        let windowLogProbs = Array(logProbs[clampedStart..<clampedEnd])
-        let windowT = windowLogProbs.count
-
+        let windowT = clampedEnd - clampedStart
         if windowT < N {
             return (-Float.infinity, clampedStart, clampedStart)
         }
 
-        let (scores, starts, ends) = terminalStates(
-            logProbs: windowLogProbs,
-            keywordTokens: keywordTokens,
-            blankId: blankId
-        )
+        let neg = -Float.greatestFiniteMagnitude
+        let halfNeg = neg / 2
+        scratch.prepare(keywordTokens: keywordTokens)
+        let sLen = scratch.expandedSymbols.count
+        let sTok = 2 * N - 1
+        let sBlank = 2 * N
+        scratch.previousScores[0] = 0
 
-        var bestEnd = 0
-        var bestScore = -Float.greatestFiniteMagnitude
+        var bestScore = neg
+        var bestStart = 0
+        var bestEndFrame = 0
 
-        for t in N...windowT {
-            if scores[t] > bestScore {
-                bestScore = scores[t]
-                bestEnd = t
+        for t in 1...windowT {
+            scratch.currentScores[0] = 0
+            scratch.currentStarts[0] = t
+            scratch.currentLastTokens[0] = 0
+            let frame = logProbs[clampedStart + t - 1]
+            let frameCount = frame.count
+            let blankProb: Float = (blankId >= 0 && blankId < frameCount) ? frame[blankId] : 0
+
+            for sIdx in 1..<sLen {
+                let sym = scratch.expandedSymbols[sIdx]
+                let added: Float
+                let isMatchFrame: Bool
+                switch sym {
+                case .blank:
+                    added = blankProb
+                    isMatchFrame = false
+                case .token(let id):
+                    added = (id >= 0 && id < frameCount) ? frame[id] : neg
+                    isMatchFrame = true
+                case .wildcard:
+                    added = 0
+                    isMatchFrame = true
+                }
+
+                let stay = scratch.previousScores[sIdx]
+                let advance = scratch.previousScores[sIdx - 1]
+                let skipBlank = canSkipBlank(scratch.expandedSymbols, at: sIdx) ? scratch.previousScores[sIdx - 2] : neg
+
+                var bestPred = stay
+                var predKind = 0
+                if advance > bestPred {
+                    bestPred = advance
+                    predKind = 1
+                }
+                if skipBlank > bestPred {
+                    bestPred = skipBlank
+                    predKind = 2
+                }
+
+                if bestPred <= halfNeg {
+                    scratch.currentScores[sIdx] = neg
+                    scratch.currentStarts[sIdx] = 0
+                    scratch.currentLastTokens[sIdx] = 0
+                    continue
+                }
+
+                scratch.currentScores[sIdx] = bestPred + added
+                switch predKind {
+                case 0:
+                    scratch.currentStarts[sIdx] = scratch.previousStarts[sIdx]
+                    scratch.currentLastTokens[sIdx] = isMatchFrame ? t : scratch.previousLastTokens[sIdx]
+                case 1:
+                    scratch.currentStarts[sIdx] = sIdx == 1 ? (t - 1) : scratch.previousStarts[sIdx - 1]
+                    scratch.currentLastTokens[sIdx] = isMatchFrame ? t : scratch.previousLastTokens[sIdx - 1]
+                default:
+                    scratch.currentStarts[sIdx] = scratch.previousStarts[sIdx - 2]
+                    scratch.currentLastTokens[sIdx] = isMatchFrame ? t : scratch.previousLastTokens[sIdx - 2]
+                }
             }
-        }
 
-        let bestStart = starts[bestEnd]
-        let actualEndFrame = ends[bestEnd]
+            if t >= N {
+                let scTok = scratch.currentScores[sTok]
+                let scBlank = scratch.currentScores[sBlank]
+                let frameScore: Float
+                let frameStart: Int
+                let frameEnd: Int
+                if scTok >= scBlank {
+                    frameScore = scTok
+                    frameStart = scratch.currentStarts[sTok]
+                    frameEnd = scratch.currentLastTokens[sTok]
+                } else {
+                    frameScore = scBlank
+                    frameStart = scratch.currentStarts[sBlank]
+                    frameEnd = scratch.currentLastTokens[sBlank]
+                }
+                if frameScore > bestScore {
+                    bestScore = frameScore
+                    bestStart = frameStart
+                    bestEndFrame = frameEnd
+                }
+            }
+
+            swap(&scratch.previousScores, &scratch.currentScores)
+            swap(&scratch.previousStarts, &scratch.currentStarts)
+            swap(&scratch.previousLastTokens, &scratch.currentLastTokens)
+        }
 
         let normFactor = nonWildcardCount(keywordTokens)
         let normalizedScore = normalizedAlignmentScore(bestScore, tokenCount: normFactor)
@@ -305,21 +446,10 @@ enum CtcDPAlgorithm {
             return (-.infinity, clampedStart, clampedStart)
         }
 
-        let globalStart = clampedStart + bestStart
-        let globalEnd = clampedStart + actualEndFrame
-
-        return (normalizedScore, globalStart, globalEnd)
+        return (normalizedScore, clampedStart + bestStart, clampedStart + bestEndFrame)
     }
 
     /// Find ALL occurrences of a keyword in the log-probabilities.
-    ///
-    /// - Parameters:
-    ///   - logProbs: CTC log-probabilities `[T, vocab_size]`
-    ///   - keywordTokens: Token IDs for the keyword
-    ///   - minScore: Minimum normalized score threshold
-    ///   - mergeOverlap: Whether to merge overlapping detections
-    ///   - blankId: Vocabulary index of the CTC blank token
-    /// - Returns: Array of `(score, startFrame, endFrame)` tuples
     static func ctcWordSpotMultiple(
         logProbs: [[Float]],
         keywordTokens: [Int],
@@ -327,45 +457,128 @@ enum CtcDPAlgorithm {
         mergeOverlap: Bool = true,
         blankId: Int = ContextBiasingConstants.defaultBlankId
     ) -> [(score: Float, startFrame: Int, endFrame: Int)] {
-        let T = logProbs.count
+        ctcWordSpotMultiple(
+            logProbs: logProbs,
+            frameRange: 0..<logProbs.count,
+            keywordTokens: keywordTokens,
+            minScore: minScore,
+            mergeOverlap: mergeOverlap,
+            blankId: blankId
+        )
+    }
+
+    /// Zero-copy `ctcWordSpotMultiple` operating directly on `frameRange` inside `logProbs`.
+    /// Returned frame indices are relative to `frameRange.lowerBound`.
+    static func ctcWordSpotMultiple(
+        logProbs: [[Float]],
+        frameRange: Range<Int>,
+        keywordTokens: [Int],
+        minScore: Float = ContextBiasingConstants.defaultMinSpotterScore,
+        mergeOverlap: Bool = true,
+        blankId: Int = ContextBiasingConstants.defaultBlankId
+    ) -> [(score: Float, startFrame: Int, endFrame: Int)] {
+        let clampedStart = max(0, frameRange.lowerBound)
+        let clampedEnd = min(logProbs.count, frameRange.upperBound)
+        let T = clampedEnd - clampedStart
         let N = keywordTokens.count
 
-        if N == 0 || T == 0 {
+        if N == 0 || T <= 0 || T < N {
             return []
         }
 
-        let (scores, starts, ends) = terminalStates(
-            logProbs: logProbs,
-            keywordTokens: keywordTokens,
-            blankId: blankId
-        )
+        let neg = -Float.greatestFiniteMagnitude
+        let halfNeg = neg / 2
+        let s = buildExpandedSequence(keywordTokens)
+        let sLen = s.count
+        var previousScores = Array(repeating: neg, count: sLen)
+        var currentScores = Array(repeating: neg, count: sLen)
+        var previousStarts = Array(repeating: 0, count: sLen)
+        var currentStarts = Array(repeating: 0, count: sLen)
+        var previousLastTokens = Array(repeating: 0, count: sLen)
+        var currentLastTokens = Array(repeating: 0, count: sLen)
+        var scores = Array(repeating: neg, count: T + 1)
+        var starts = Array(repeating: 0, count: T + 1)
+        var ends = Array(repeating: 0, count: T + 1)
+        previousScores[0] = 0
+
+        let sTok = 2 * N - 1
+        let sBlank = 2 * N
+        for t in 1...T {
+            currentScores[0] = 0
+            currentStarts[0] = t
+            currentLastTokens[0] = 0
+            let frame = logProbs[clampedStart + t - 1]
+            let frameCount = frame.count
+            let blankProb: Float = (blankId >= 0 && blankId < frameCount) ? frame[blankId] : 0
+            for sIdx in 1..<sLen {
+                let sym = s[sIdx]
+                let added: Float
+                let isMatchFrame: Bool
+                switch sym {
+                case .blank:
+                    added = blankProb
+                    isMatchFrame = false
+                case .token(let id):
+                    added = (id >= 0 && id < frameCount) ? frame[id] : neg
+                    isMatchFrame = true
+                case .wildcard:
+                    added = 0
+                    isMatchFrame = true
+                }
+                let stay = previousScores[sIdx]
+                let advance = previousScores[sIdx - 1]
+                let skipBlank = canSkipBlank(s, at: sIdx) ? previousScores[sIdx - 2] : neg
+                var bestPred = stay
+                var predKind = 0
+                if advance > bestPred { bestPred = advance; predKind = 1 }
+                if skipBlank > bestPred { bestPred = skipBlank; predKind = 2 }
+                if bestPred <= halfNeg {
+                    currentScores[sIdx] = neg
+                    currentStarts[sIdx] = 0
+                    currentLastTokens[sIdx] = 0
+                    continue
+                }
+                currentScores[sIdx] = bestPred + added
+                switch predKind {
+                case 0:
+                    currentStarts[sIdx] = previousStarts[sIdx]
+                    currentLastTokens[sIdx] = isMatchFrame ? t : previousLastTokens[sIdx]
+                case 1:
+                    currentStarts[sIdx] = sIdx == 1 ? (t - 1) : previousStarts[sIdx - 1]
+                    currentLastTokens[sIdx] = isMatchFrame ? t : previousLastTokens[sIdx - 1]
+                default:
+                    currentStarts[sIdx] = previousStarts[sIdx - 2]
+                    currentLastTokens[sIdx] = isMatchFrame ? t : previousLastTokens[sIdx - 2]
+                }
+            }
+            let scTok = currentScores[sTok]
+            let scBlank = currentScores[sBlank]
+            if scTok >= scBlank {
+                scores[t] = scTok
+                starts[t] = currentStarts[sTok]
+                ends[t] = currentLastTokens[sTok]
+            } else {
+                scores[t] = scBlank
+                starts[t] = currentStarts[sBlank]
+                ends[t] = currentLastTokens[sBlank]
+            }
+            swap(&previousScores, &currentScores)
+            swap(&previousStarts, &currentStarts)
+            swap(&previousLastTokens, &currentLastTokens)
+        }
 
         let wildcardFreeCount = nonWildcardCount(keywordTokens)
         let normFactor = max(1, wildcardFreeCount)
-
         var candidates: [(score: Float, startFrame: Int, endFrame: Int)] = []
-
-        guard T >= N else { return [] }
 
         for t in N...T {
             let rawScore = scores[t]
             let normalizedScore = normalizedAlignmentScore(rawScore, tokenCount: normFactor)
             guard normalizedScore.isFinite else { continue }
-
-            let prevScore =
-                t > N
-                ? normalizedAlignmentScore(scores[t - 1], tokenCount: normFactor) : -.infinity
-            let nextScore =
-                t < T
-                ? normalizedAlignmentScore(scores[t + 1], tokenCount: normFactor) : -.infinity
-
-            let isLocalMax = normalizedScore >= prevScore && normalizedScore > nextScore
-            let meetsThreshold = normalizedScore >= minScore
-
-            if isLocalMax && meetsThreshold {
-                let startFrame = starts[t]
-                let actualEndFrame = ends[t]
-                candidates.append((score: normalizedScore, startFrame: startFrame, endFrame: actualEndFrame))
+            let prevScore = t > N ? normalizedAlignmentScore(scores[t - 1], tokenCount: normFactor) : -.infinity
+            let nextScore = t < T ? normalizedAlignmentScore(scores[t + 1], tokenCount: normFactor) : -.infinity
+            if normalizedScore >= prevScore && normalizedScore > nextScore && normalizedScore >= minScore {
+                candidates.append((score: normalizedScore, startFrame: starts[t], endFrame: ends[t]))
             }
         }
 
@@ -381,9 +594,7 @@ enum CtcDPAlgorithm {
                 }
             }
             if bestEnd > 0 && bestScore.isFinite && bestScore >= minScore {
-                let startFrame = starts[bestEnd]
-                let actualEndFrame = ends[bestEnd]
-                candidates.append((score: bestScore, startFrame: startFrame, endFrame: actualEndFrame))
+                candidates.append((score: bestScore, startFrame: starts[bestEnd], endFrame: ends[bestEnd]))
             }
         }
 

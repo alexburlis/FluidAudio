@@ -3,7 +3,10 @@ import Foundation
 extension VocabularyRescorer {
     /// `normalizeForSimilarity` after folding the curly apostrophe (which it would drop) into `'`.
     static func normalizedLexical(_ text: String) -> String {
-        normalizeForSimilarity(text.replacingOccurrences(of: "’", with: "'"))
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            return normalizeForSimilarity(text)
+        }
+        return normalizeForSimilarity(text.replacingOccurrences(of: "’", with: "'"))
     }
 
     /// Slack for comparing TDT timestamps. A word's end (`start + duration`) and the next word's start
@@ -155,6 +158,82 @@ extension VocabularyRescorer {
     struct RecognizedVocabularySpans {
         let ranges: [Range<Int>]
         let byCanonical: [String: [Range<Int>]]
+    }
+
+    /// Index recognized phrases once per request using precomputed word lexical forms and compiled term lengths.
+    static func recognizedVocabularySpans(
+        in words: [PreparedWord],
+        canonicalByLength: [Int: Set<String>]
+    ) -> RecognizedVocabularySpans {
+        guard !words.isEmpty, !canonicalByLength.isEmpty else {
+            return RecognizedVocabularySpans(ranges: [], byCanonical: [:])
+        }
+        var ranges = Set<Range<Int>>()
+        var byCanonical: [String: [Range<Int>]] = [:]
+        for (count, canonicals) in canonicalByLength where count <= words.count {
+            if count == 1 {
+                for start in 0..<words.count {
+                    let wordLex = words[start].lexical
+                    let range = start..<(start + 1)
+                    if canonicals.contains(wordLex) {
+                        ranges.insert(range)
+                        byCanonical[wordLex, default: []].append(range)
+                    }
+                    let utf8Count = wordLex.utf8.count
+                    if utf8Count > 2 {
+                        if wordLex.hasSuffix("'s") {
+                            let stripped = String(wordLex.dropLast(2))
+                            if canonicals.contains(stripped) {
+                                ranges.insert(range)
+                                byCanonical[stripped, default: []].append(range)
+                            }
+                        } else if wordLex.hasSuffix("s'") {
+                            let stripped = String(wordLex.dropLast())
+                            if canonicals.contains(stripped) {
+                                ranges.insert(range)
+                                byCanonical[stripped, default: []].append(range)
+                            }
+                        }
+                    }
+                }
+            } else {
+                var phrase = ""
+                phrase.reserveCapacity(count * 12)
+                for start in 0...(words.count - count) {
+                    phrase.removeAll(keepingCapacity: true)
+                    let range = start..<(start + count)
+                    for idx in range {
+                        let lex = words[idx].lexical
+                        guard !lex.isEmpty else { continue }
+                        if !phrase.isEmpty { phrase.append(" ") }
+                        phrase.append(lex)
+                    }
+                    if canonicals.contains(phrase) {
+                        ranges.insert(range)
+                        byCanonical[phrase, default: []].append(range)
+                    }
+                    if phrase.utf8.count > 2 {
+                        if phrase.hasSuffix("'s") {
+                            let stripped = String(phrase.dropLast(2))
+                            if canonicals.contains(stripped) {
+                                ranges.insert(range)
+                                byCanonical[stripped, default: []].append(range)
+                            }
+                        } else if phrase.hasSuffix("s'") {
+                            let stripped = String(phrase.dropLast())
+                            if canonicals.contains(stripped) {
+                                ranges.insert(range)
+                                byCanonical[stripped, default: []].append(range)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return RecognizedVocabularySpans(
+            ranges: ranges.sorted {
+                $0.lowerBound == $1.lowerBound ? $0.upperBound < $1.upperBound : $0.lowerBound < $1.lowerBound
+            }, byCanonical: byCanonical)
     }
 
     /// Index recognized phrases once per request. Normalize each term/word once,

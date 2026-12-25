@@ -82,17 +82,37 @@ public actor AsrManager {
     public func prepareBatchWindows(
         _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
     ) async throws -> Int? {
+        try await prepareBatchWindowsWithPrefix(samples, language: language, reuse: reuse).nextSample
+    }
+
+    /// Prepare reusable interior windows and return the merged interior prefix transcript and timings
+    /// already produced without decoding the final window or allocating any extra inference.
+    public func prepareBatchWindowsWithPrefix(
+        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
+    ) async throws -> (nextSample: Int?, prefixTranscript: String, prefixTokenTimings: [TokenTiming]) {
         guard isAvailable, let models = asrModels else { throw ASRError.notInitialized }
         guard customVocabularyTerms.isEmpty, samples.count > ASRConstants.maxModelSamples, models.version.isV3Family,
             !melChunkContext, !dualDecodeArbitration
-        else { return nil }
+        else { return (nil, "", []) }
         try Task.checkCancellation()
         async let tables = models.seamCache.tables(for: models)
         let processor = ChunkProcessor(audioSamples: samples, reuse: reuse.cache)
-        let next = try await processor.prepareInteriorWindows(
+        let (next, merged) = try await processor.prepareInteriorWindowsWithMerged(
             using: self, modelVersion: models.version, language: language)
         _ = await tables
-        return next
+        guard !merged.isEmpty else {
+            return (next, "", [])
+        }
+        let result = processTranscriptionResult(
+            tokenIds: merged.map(\.token),
+            timestamps: merged.map(\.timestamp),
+            confidences: merged.map(\.confidence),
+            tokenDurations: merged.map(\.duration),
+            encoderSequenceLength: ASRConstants.calculateEncoderFrames(from: samples.count),
+            audioSampleCount: samples.count,
+            processingTime: 0
+        )
+        return (next, result.text, result.tokenTimings ?? [])
     }
 
     internal func seamTables(reuse: BatchWindowReuseCache?) async -> SeamVocabulary {

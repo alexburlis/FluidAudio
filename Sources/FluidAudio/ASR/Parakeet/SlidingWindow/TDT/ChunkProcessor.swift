@@ -867,19 +867,60 @@ struct ChunkProcessor {
     func prepareInteriorWindows(
         using manager: AsrManager, modelVersion: AsrModelVersion, language: Language?
     ) async throws -> Int? {
+        try await prepareInteriorWindowsWithMerged(using: manager, modelVersion: modelVersion, language: language)
+            .nextSample
+    }
+
+    func prepareInteriorWindowsWithMerged(
+        using manager: AsrManager, modelVersion: AsrModelVersion, language: Language?
+    ) async throws -> (nextSample: Int?, mergedTokens: [TokenWindow]) {
         let (windows, threshold, nextSample) = try windowPlan(
             melChunkContext: false, modelVersion: modelVersion, pauseCutWindows: await manager.hasEncoderLadder)
+        let interior = windows.prefix { !$0.isLastChunk }
         // Normally only one new window. No worker pool, provisional last decode,
-        // host progress, merging, gap repair or text assembly during capture.
-        for window in windows where !window.isLastChunk {
+        // host progress, gap repair or text assembly during capture.
+        var outputs: [[TokenWindow]] = []
+        outputs.reserveCapacity(interior.count)
+        for window in interior {
             try Task.checkCancellation()
             let samples = try readSamples(offset: window.contextStart, count: window.audioEnd - window.contextStart)
-            _ = try await Self.decodeWindow(
+            let (windowTokens, windowTimestamps, windowConfidences, windowDurations) = try await Self.decodeWindow(
                 window, samples: samples, threshold: threshold, modelVersion: modelVersion,
                 using: manager, decoderLayers: modelVersion.decoderLayers, maxModelSamples: maxModelSamples,
                 language: language, reuse: reuse)
+            guard windowTokens.count == windowTimestamps.count && windowTokens.count == windowConfidences.count else {
+                throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
+            }
+            let durations =
+                windowDurations.count == windowTokens.count
+                ? windowDurations : Array(repeating: 0, count: windowTokens.count)
+            let windowData: [TokenWindow] = zip(
+                zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
+            ).map {
+                (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
+            }
+            outputs.append(windowData)
         }
-        return nextSample
+        guard var mergedTokens = outputs.first else {
+            return (nextSample, [])
+        }
+        if outputs.count > 1 {
+            let seam = await manager.seamTables(reuse: reuse)
+            let seamTimingRealignment = await manager.seamTimingRealignment
+            let chunkWindows = interior.map(\.frames)
+            for (index, chunk) in outputs.enumerated().dropFirst() {
+                mergedTokens = mergeChunks(
+                    mergedTokens,
+                    chunk,
+                    spliceSafeTokenIds: seam.spliceSafe,
+                    caseVariantIds: seam.caseVariants,
+                    punctuationTokenIds: seam.punctuation,
+                    seam: seamTimingRealignment
+                        ? SeamWindows(left: chunkWindows[index - 1], right: chunkWindows[index]) : nil
+                )
+            }
+        }
+        return (nextSample, mergedTokens)
     }
 
     func process(

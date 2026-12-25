@@ -21,6 +21,10 @@ public struct VocabularyRescorer: Sendable {
     let vocabularyNormalizedSet: Set<String>
     /// Each term's `neverReplace` entries, by lowercased term text (`prepareNeverReplaceForms`).
     let neverReplaceForms: [String: [String]]
+    /// Immutable identifier for this compiled rescorer instance (used for incremental checkpoint validation).
+    let identity: UUID
+    /// Precompiled term tables, histograms, alternate token IDs, and preflight buckets.
+    let compiledVocabulary: CompiledVocabulary
 
     struct TermFormKey: Hashable, Sendable {
         let text: String
@@ -262,16 +266,25 @@ public struct VocabularyRescorer: Sendable {
         acousticRescueBlankId: Int? = nil
     ) {
         let formsByText = Self.prepareNormalizedForms(for: vocabulary)
+        let vocabNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
+        let neverReplace = Self.prepareNeverReplaceForms(for: vocabulary)
         self.normalizedTermForms = formsByText
-        self.vocabularyNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
+        self.vocabularyNormalizedSet = vocabNormalizedSet
         self.acousticRescueBlankId = spotter?.blankId ?? acousticRescueBlankId
-        self.neverReplaceForms = Self.prepareNeverReplaceForms(for: vocabulary)
+        self.neverReplaceForms = neverReplace
         self.vocabulary = vocabulary
         self.config = config
         self.ctcTokenizer = ctcTokenizer
         self.useBKTree = useBKTree
         self.bkTree = bkTree
         self.bkTreeMaxDistance = bkTreeMaxDistance
+        self.identity = UUID()
+        self.compiledVocabulary = Self.compileVocabulary(
+            vocabulary: vocabulary,
+            formsByKey: formsByText,
+            neverReplaceForms: neverReplace,
+            tokenizer: ctcTokenizer
+        )
         #if DEBUG
         self.debugMode = true  // Verbose logging in DEBUG builds
         #else
@@ -495,10 +508,62 @@ public struct VocabularyRescorer: Sendable {
         var minConfidence: Float? = nil
     }
 
+    /// Fast ASCII-first alphanumeric check (explicit closure avoids Swift 6.4 `-O` miscompilation).
+    @inline(__always)
+    static func containsAlphanumeric(_ text: String) -> Bool {
+        if text.utf8.allSatisfy({ $0 < 128 }) {
+            for b in text.utf8 {
+                if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                    return true
+                }
+            }
+            return false
+        }
+        return text.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    @inline(__always)
+    static func trimASCIIWhitespace(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let utf8 = text.utf8
+        if utf8.allSatisfy({ $0 < 128 }) {
+            guard let first = utf8.first, let last = utf8.last else { return text }
+            if first != 32 && first != 9 && first != 10 && first != 13
+                && last != 32 && last != 9 && last != 10 && last != 13
+            {
+                return text
+            }
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end {
+                let b = utf8[start]
+                if b == 32 || b == 9 || b == 10 || b == 13 {
+                    utf8.formIndex(after: &start)
+                } else {
+                    break
+                }
+            }
+            while end > start {
+                let prev = utf8.index(before: end)
+                let b = utf8[prev]
+                if b == 32 || b == 9 || b == 10 || b == 13 {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            if start == utf8.startIndex && end == utf8.endIndex { return text }
+            if start == end { return "" }
+            return String(decoding: utf8[start..<end], as: UTF8.self)
+        }
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
     /// Build word-level timings from token timings.
     /// Tokens starting with space " " or "▁" (SentencePiece) begin new words.
     static func buildWordTimings(from tokenTimings: [TokenTiming]) -> [WordTiming] {
         var wordTimings: [WordTiming] = []
+        wordTimings.reserveCapacity(tokenTimings.count / 2 + 1)
         var currentWord = ""
         var wordStart: Double = 0
         var wordEnd: Double = 0
@@ -520,7 +585,7 @@ public struct VocabularyRescorer: Sendable {
 
             if startsNewWord && !currentWord.isEmpty {
                 // Save previous word (trim any leading/trailing whitespace)
-                let trimmedWord = currentWord.trimmingCharacters(in: .whitespaces)
+                let trimmedWord = trimASCIIWhitespace(currentWord)
                 if !trimmedWord.isEmpty {
                     wordTimings.append(
                         WordTiming(
@@ -548,14 +613,13 @@ public struct VocabularyRescorer: Sendable {
             }
             wordEnd = timing.endTime
             wordTokenEnd = tokenIndex + 1
-            // A closure: `contains(where: CharacterSet.alphanumerics.contains)` is miscompiled by Swift 6.4 `-O`.
-            if token.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) {
+            if containsAlphanumeric(token) {
                 wordMinConfidence = min(wordMinConfidence, timing.confidence)
             }
         }
 
         // Save final word
-        let trimmedWord = currentWord.trimmingCharacters(in: .whitespaces)
+        let trimmedWord = trimASCIIWhitespace(currentWord)
         if !trimmedWord.isEmpty {
             wordTimings.append(
                 WordTiming(
