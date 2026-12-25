@@ -41,7 +41,7 @@ final class SeamGapRepairTests: XCTestCase {
     }
 
     private func token(_ id: Int, _ timestamp: Int) -> ChunkProcessor.TokenWindow {
-        (token: id, timestamp: timestamp, confidence: 0.9, duration: 1)
+        .init(token: id, timestamp: timestamp, confidence: 0.9, duration: 1)
     }
 
     /// A bordering word as `neighborWord` would describe it.
@@ -368,14 +368,14 @@ final class SeamGapRepairTests: XCTestCase {
         // "Are you ready? Just a little bit." decoded with "a" at 0.38: the
         // run is confident as a whole and must be accepted.
         let candidate: [ChunkProcessor.TokenWindow] = [0.63, 1.0, 1.0, 0.97, 0.69, 0.38, 0.94, 1.0].enumerated().map {
-            (token: 5, timestamp: $0.offset, confidence: $0.element, duration: 1)
+            .init(token: 5, timestamp: $0.offset, confidence: $0.element, duration: 1)
         }
         XCTAssertTrue(ChunkProcessor.isConfidentSplice(candidate))
     }
 
     func testMedianConfidenceGateRejectsNoiseHallucination() {
         let candidate: [ChunkProcessor.TokenWindow] = [0.12, 0.31, 0.5, 0.9].enumerated().map {
-            (token: 5, timestamp: $0.offset, confidence: $0.element, duration: 1)
+            .init(token: 5, timestamp: $0.offset, confidence: $0.element, duration: 1)
         }
         XCTAssertFalse(ChunkProcessor.isConfidentSplice(candidate))
         XCTAssertFalse(ChunkProcessor.isConfidentSplice([]))

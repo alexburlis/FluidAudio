@@ -110,8 +110,12 @@ public struct AsrModels: Sendable {
     public let encoderLadder: [EncoderLadderFunction]
     public let configuration: MLModelConfiguration
     public let vocabulary: [Int: String]
+    // Decoder punctuation depends only on this immutable vocabulary. Manager clones share it.
+    let sentenceFinalPunctuationIds: Set<Int>
     // Shared by managers using this exact, immutable model load. Short requests never build the tables.
     let seamCache = SeamVocabulary.Cache()
+    // Clones share a load. Reconstructing the model set invalidates any evidence from an older load.
+    let ultraFillerLoadID = UUID()
     public let version: AsrModelVersion
 
     private static let logger = AppLogger(category: "AsrModels")
@@ -135,6 +139,7 @@ public struct AsrModels: Sendable {
         self.ctcHead = ctcHead
         self.configuration = configuration
         self.vocabulary = vocabulary
+        self.sentenceFinalPunctuationIds = ASRConstants.punctuationTokenIds(in: vocabulary)
         self.version = version
     }
 

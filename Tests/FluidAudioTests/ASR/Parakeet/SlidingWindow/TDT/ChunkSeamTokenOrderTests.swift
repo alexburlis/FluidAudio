@@ -9,10 +9,10 @@ import XCTest
 /// timestamps upward without reordering.
 final class ChunkSeamTokenOrderTests: XCTestCase {
 
-    private typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
+    private typealias TokenWindow = ChunkProcessor.TokenWindow
 
     private func tok(_ id: Int, _ ts: Int) -> TokenWindow {
-        (token: id, timestamp: ts, confidence: 0.9, duration: 1)
+        .init(token: id, timestamp: ts, confidence: 0.9, duration: 1)
     }
 
     /// "im Frühjahr": the right window's "Früh" carries a frame index one
@@ -71,8 +71,8 @@ final class ChunkSeamTokenOrderTests: XCTestCase {
 
     func testConfidenceAndDurationArePreserved() {
         let merged = [
-            (token: 1, timestamp: 30, confidence: Float(0.8), duration: 3),
-            (token: 2, timestamp: 28, confidence: Float(0.6), duration: 2),
+            TokenWindow(token: 1, timestamp: 30, confidence: Float(0.8), duration: 3),
+            TokenWindow(token: 2, timestamp: 28, confidence: Float(0.6), duration: 2),
         ]
         let result = ChunkProcessor.enforceMonotonicTimestamps(merged)
         XCTAssertEqual(result[1].timestamp, 30)

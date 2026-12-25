@@ -522,7 +522,7 @@ public actor UnifiedAsrManager {
             frameRange: 0..<encoderLength,
             globalFrameOffset: chunkStart / config.frameSamples
         )
-        return emissions.map { (token: $0.token, timestamp: $0.frame, confidence: $0.prob, duration: 0) }
+        return emissions.map { .init(token: $0.token, timestamp: $0.frame, confidence: $0.prob, duration: 0) }
     }
 
     // MARK: - Reset / Cleanup

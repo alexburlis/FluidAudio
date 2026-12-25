@@ -78,17 +78,21 @@ public actor AsrManager {
 
     /// Prepare reusable interior windows of a growing v3 no-mel recording. Returns a suggested
     /// next input sample count. Silence or a changed recording can invalidate this prediction.
+    /// Ultra also prepares interior gap probes when repair is enabled and cache slots are free.
     /// Finalize with normal transcribe using the same recording-scoped context.
     public func prepareBatchWindows(
-        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
+        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext,
+        fillerRequest: UltraFillerRequest? = nil
     ) async throws -> Int? {
-        try await prepareBatchWindowsWithPrefix(samples, language: language, reuse: reuse).nextSample
+        try await prepareBatchWindowsWithPrefix(samples, language: language, reuse: reuse, fillerRequest: fillerRequest)
+            .nextSample
     }
 
     /// Prepare reusable interior windows and return the merged interior prefix transcript and timings
     /// already produced without decoding the final window or allocating any extra inference.
     public func prepareBatchWindowsWithPrefix(
-        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext
+        _ samples: [Float], language: Language? = nil, reuse: BatchWindowReuseContext,
+        fillerRequest: UltraFillerRequest? = nil
     ) async throws -> (nextSample: Int?, prefixTranscript: String, prefixTokenTimings: [TokenTiming]) {
         guard isAvailable, let models = asrModels else { throw ASRError.notInitialized }
         guard customVocabularyTerms.isEmpty, samples.count > ASRConstants.maxModelSamples, models.version.isV3Family,
@@ -97,8 +101,12 @@ public actor AsrManager {
         try Task.checkCancellation()
         async let tables = models.seamCache.tables(for: models)
         let processor = ChunkProcessor(audioSamples: samples, reuse: reuse.cache)
-        let (next, merged) = try await processor.prepareInteriorWindowsWithMerged(
-            using: self, modelVersion: models.version, language: language)
+        let scope = fillerScope(language: language, request: fillerRequest)
+        let (next, merged) = try await UltraFillerRemoval.$scope.withValue(scope) {
+            try await processor.prepareInteriorWindowsWithMerged(
+                using: self, modelVersion: models.version, language: language
+            )
+        }
         _ = await tables
         guard !merged.isEmpty else {
             return (next, "", [])
@@ -108,6 +116,7 @@ public actor AsrManager {
             timestamps: merged.map(\.timestamp),
             confidences: merged.map(\.confidence),
             tokenDurations: merged.map(\.duration),
+            fillerSignals: nil,
             encoderSequenceLength: ASRConstants.calculateEncoderFrames(from: samples.count),
             audioSampleCount: samples.count,
             processingTime: 0
@@ -189,21 +198,13 @@ public actor AsrManager {
             self.decoderModel = models.decoder
             self.jointModel = models.joint
             self.vocabulary = models.vocabulary
-            self.punctuationTokenIds = ASRConstants.punctuationTokenIds(in: models.vocabulary)
+            self.punctuationTokenIds = models.sentenceFinalPunctuationIds
         }
 
-        // Pre-warm caches if possible
+        // Only the preprocessor obtains its input from the shared array cache.
         Task {
             await sharedMLArrayCache.prewarm(shapes: [
-                ([NSNumber(value: 1), NSNumber(value: ASRConstants.maxModelSamples)], .float32),
-                ([NSNumber(value: 1)], .int32),
-                (
-                    [
-                        NSNumber(value: 2),
-                        NSNumber(value: 1),
-                        NSNumber(value: ASRConstants.decoderHiddenSize),
-                    ], .float32
-                ),
+                ([NSNumber(value: 1), NSNumber(value: ASRConstants.maxModelSamples)], .float32)
             ])
         }
     }
@@ -284,7 +285,7 @@ public actor AsrManager {
         self.decoderModel = models.decoder
         self.jointModel = models.joint
         self.vocabulary = models.vocabulary
-        self.punctuationTokenIds = ASRConstants.punctuationTokenIds(in: models.vocabulary)
+        self.punctuationTokenIds = models.sentenceFinalPunctuationIds
 
         logger.info("AsrManager loaded successfully with provided models")
     }
@@ -456,7 +457,10 @@ public actor AsrManager {
                 punctuationTokenIds: punctuationTokenIds,
                 emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
                 initialTimeIndexOverride: initialTimeIndexOverride,
-                vocabularyTerms: customVocabularyTerms
+                vocabularyTerms: customVocabularyTerms,
+                fillerLanguage: models.version == .ultra
+                    && UltraFillerRemoval.scope?.modelID == models.ultraFillerLoadID
+                    ? UltraFillerRemoval.scope?.request.language : nil
             )
         case .tdtJa:
             // The Japanese model outputs Kanji / Hiragana / Katakana, none of
@@ -607,6 +611,7 @@ public actor AsrManager {
     ///   - language: Optional language hint for script-aware token filtering (v3 only).
     ///     When set, top-K tokens that don't match the language's script are skipped
     ///     in favor of matching candidates. Silently ignored for v2 / tdtCtc110m / tdtJa.
+    ///   - fillerRequest: Frozen English Ultra request for the final batch. Omit for ordinary transcription.
     ///   - reuse: Optional context for repeated calls on one growing recording (previews, then a final
     ///     pass). Windows byte-identical to ones decoded earlier through the same context are not decoded
     ///     again; see ``BatchWindowReuseContext``. `nil` (the default) decodes every window.
@@ -617,15 +622,44 @@ public actor AsrManager {
         _ audioSamples: [Float],
         decoderState: inout TdtDecoderState,
         language: Language? = nil,
-        reuse: BatchWindowReuseContext? = nil
+        reuse: BatchWindowReuseContext? = nil,
+        fillerRequest: UltraFillerRequest? = nil
     ) async throws -> ASRResult {
-        try await withTranscriptionProgress { emitter in
+        let version = modelVersion
+        let scope = fillerScope(language: language, request: fillerRequest)
+        var result = try await withTranscriptionProgress(scope: scope) { emitter in
             try await transcribeWithState(
                 audioSamples, decoderState: &decoderState, language: language, reuse: reuse?.cache, emitter: emitter)
         }
+        if let fillerRequest {
+            if let reason = fillerRequest.ineligibility(language: language, model: version) {
+                result.ultraFillerState = .refused(fillerRequest, .ineligible(reason))
+            } else if scope?.modelID != asrModels?.ultraFillerLoadID {
+                result.ultraFillerState = .refused(fillerRequest, .degraded(.stale))
+            }
+        }
+        return result
+    }
+
+    private func fillerScope(language: Language?, request: UltraFillerRequest?) -> UltraFillerScope? {
+        guard let request, let models = asrModels,
+            request.ineligibility(language: language, model: models.version) == nil
+        else { return nil }
+        return UltraFillerScope(request: request, modelID: models.ultraFillerLoadID, vocabulary: customVocabularyTerms)
     }
 
     private func withTranscriptionProgress(
+        scope: UltraFillerScope? = nil,
+        _ transcribe: (ProgressEmitter?) async throws -> ASRResult
+    ) async throws -> ASRResult {
+        // Child tasks inherit a parent's detector. An explicit opt-out must also clear that scope.
+        guard scope != UltraFillerRemoval.scope else { return try await reportProgress(transcribe) }
+        return try await UltraFillerRemoval.$scope.withValue(scope) {
+            try await reportProgress(transcribe)
+        }
+    }
+
+    private func reportProgress(
         _ transcribe: (ProgressEmitter?) async throws -> ASRResult
     ) async throws -> ASRResult {
         guard await progressEmitter.claimSession() else { return try await transcribe(nil) }

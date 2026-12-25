@@ -7,7 +7,14 @@ struct ChunkProcessor {
     let reuse: BatchWindowReuseCache?
 
     private let logger = AppLogger(category: "ChunkProcessor")
-    typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
+    struct TokenWindow: Sendable {
+        let token: Int
+        var timestamp: Int
+        let confidence: Float
+        var duration: Int
+        var fillerSignal: UltraFillerSignal?
+    }
+
     private struct TaskResult: Sendable {
         let index: Int
         let tokens: [TokenWindow]
@@ -796,9 +803,14 @@ struct ChunkProcessor {
         punctuationTokenIds: Set<Int>? = nil,
         seam: SeamWindows? = nil
     ) -> [(token: Int, timestamp: Int, confidence: Float, duration: Int)] {
-        mergeChunks(
-            left, right, spliceSafeTokenIds: spliceSafeTokenIds, caseVariantIds: caseVariantIds,
-            punctuationTokenIds: punctuationTokenIds, seam: seam)
+        func convert(_ item: (Int, Int, Float, Int)) -> TokenWindow {
+            TokenWindow(token: item.0, timestamp: item.1, confidence: item.2, duration: item.3)
+        }
+        return mergeChunks(
+            left.map(convert), right.map(convert), spliceSafeTokenIds: spliceSafeTokenIds,
+            caseVariantIds: caseVariantIds,
+            punctuationTokenIds: punctuationTokenIds, seam: seam
+        ).map { ($0.token, $0.timestamp, $0.confidence, $0.duration) }
     }
     #endif
 
@@ -851,9 +863,9 @@ struct ChunkProcessor {
     private static func decodeWindow(
         _ window: PlannedWindow, samples: [Float], threshold: Float?, modelVersion: AsrModelVersion?,
         using manager: AsrManager, decoderLayers: Int, maxModelSamples: Int,
-        language: Language?, reuse: BatchWindowReuseCache?
-    ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], durations: [Int]) {
-        try await transcribeChunk(
+        language: Language?, reuse: BatchWindowReuseCache?, hitPolicy: BatchWindowReuseCache.HitPolicy
+    ) async throws -> [TokenWindow] {
+        let window = try await transcribeChunk(
             samples: samples, contextSamples: window.contextSamples, chunkStart: window.chunkStartOffset,
             isLastChunk: window.isLastChunk,
             flushPendingTokens: flushesPendingTokens(
@@ -861,7 +873,9 @@ struct ChunkProcessor {
                 quietTail: threshold.map { hasQuietTail(samples, rmsThreshold: $0) } ?? false),
             using: manager, decoderLayers: decoderLayers, maxModelSamples: maxModelSamples, language: language,
             emitTokensAfterFrame: window.emitTokensAfterFrame,
-            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0, reuse: reuse)
+            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0, reuse: reuse, hitPolicy: hitPolicy)
+
+        return try window.windows()
     }
 
     func prepareInteriorWindows(
@@ -876,51 +890,35 @@ struct ChunkProcessor {
     ) async throws -> (nextSample: Int?, mergedTokens: [TokenWindow]) {
         let (windows, threshold, nextSample) = try windowPlan(
             melChunkContext: false, modelVersion: modelVersion, pauseCutWindows: await manager.hasEncoderLadder)
+        // A single worker warms only interior decodes. Keep a slot for the final window,
+        // and never let speculative repairs displace the primary windows just touched.
         let interior = windows.prefix { !$0.isLastChunk }
-        // Normally only one new window. No worker pool, provisional last decode,
-        // host progress, gap repair or text assembly during capture.
+        let budget = GapPreparationBudget(capacity: reuse?.maximumEntries ?? 0, interiorCount: interior.count)
+        // With more windows than slots, a full scan would evict the start of the
+        // recording before the next snapshot and before Stop. Keep a reusable prefix.
+        let limit = modelVersion == .ultra ? budget.primaryCount : interior.count
         var outputs: [[TokenWindow]] = []
-        outputs.reserveCapacity(interior.count)
-        for window in interior {
+        for window in interior.prefix(limit) {
             try Task.checkCancellation()
             let samples = try readSamples(offset: window.contextStart, count: window.audioEnd - window.contextStart)
-            let (windowTokens, windowTimestamps, windowConfidences, windowDurations) = try await Self.decodeWindow(
+            let tokens = try await Self.decodeWindow(
                 window, samples: samples, threshold: threshold, modelVersion: modelVersion,
                 using: manager, decoderLayers: modelVersion.decoderLayers, maxModelSamples: maxModelSamples,
-                language: language, reuse: reuse)
-            guard windowTokens.count == windowTimestamps.count && windowTokens.count == windowConfidences.count else {
-                throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-            }
-            let durations =
-                windowDurations.count == windowTokens.count
-                ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-            let windowData: [TokenWindow] = zip(
-                zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-            ).map {
-                (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-            }
-            outputs.append(windowData)
+                language: language, reuse: reuse, hitPolicy: .refresh)
+            outputs.append(tokens)
         }
-        guard var mergedTokens = outputs.first else {
-            return (nextSample, [])
+
+        if modelVersion == .ultra, budget.remaining > 0, outputs.count > 1, await manager.seamGapRepair {
+            try Task.checkCancellation()
+            // Discard the provisional merge for ASR output. Only exact raw decodes survive
+            // for Stop; return the merged interior sequence solely for incremental dictionary prep.
+            let merged = try await mergeAndRepair(
+                outputs, chunkWindows: interior.map(\.frames), using: manager, workers: [manager],
+                decoderLayers: modelVersion.decoderLayers, modelVersion: modelVersion,
+                flushRmsThreshold: threshold, language: language, preparation: budget)
+            return (nextSample, merged)
         }
-        if outputs.count > 1 {
-            let seam = await manager.seamTables(reuse: reuse)
-            let seamTimingRealignment = await manager.seamTimingRealignment
-            let chunkWindows = interior.map(\.frames)
-            for (index, chunk) in outputs.enumerated().dropFirst() {
-                mergedTokens = mergeChunks(
-                    mergedTokens,
-                    chunk,
-                    spliceSafeTokenIds: seam.spliceSafe,
-                    caseVariantIds: seam.caseVariants,
-                    punctuationTokenIds: seam.punctuation,
-                    seam: seamTimingRealignment
-                        ? SeamWindows(left: chunkWindows[index - 1], right: chunkWindows[index]) : nil
-                )
-            }
-        }
-        return (nextSample, mergedTokens)
+        return (nextSample, outputs.count == 1 ? outputs[0] : [])
     }
 
     func process(
@@ -960,11 +958,11 @@ struct ChunkProcessor {
             melChunkContext: melChunkContext, modelVersion: modelVersion,
             pauseCutWindows: await manager.hasEncoderLadder)
 
+        let primaryHitPolicy = await reuse?.takePrimaryHitPolicy() ?? .refresh
         var chunkOutputs: [[TokenWindow]?] = Array(repeating: nil, count: plan.count)
         // Each chunk's window in global frames, kept in step with
         // `chunkOutputs` for the seam timing rule in the merge.
         let chunkWindows = plan.map(\.frames)
-        let seamTimingRealignment = await manager.seamTimingRealignment
         var availableWorkers = Array(workers.indices)
         var inFlight = 0
 
@@ -1000,29 +998,11 @@ struct ChunkProcessor {
                 let worker = workers[workerIndex]
 
                 group.addTask {
-                    let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                        try await Self.decodeWindow(
-                            window, samples: chunkSamplesArray, threshold: flushRmsThreshold,
-                            modelVersion: modelVersion, using: worker, decoderLayers: decoderLayers,
-                            maxModelSamples: maxModelSamples, language: language, reuse: reuse)
-
-                    guard
-                        windowTokens.count == windowTimestamps.count
-                            && windowTokens.count == windowConfidences.count
-                    else {
-                        throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-                    }
-
-                    let durations =
-                        windowDurations.count == windowTokens.count
-                        ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-                    let windowData: [TokenWindow] = zip(
-                        zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-                    ).map {
-                        (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-                    }
-
+                    let windowData = try await Self.decodeWindow(
+                        window, samples: chunkSamplesArray, threshold: flushRmsThreshold,
+                        modelVersion: modelVersion, using: worker, decoderLayers: decoderLayers,
+                        maxModelSamples: maxModelSamples, language: language, reuse: reuse,
+                        hitPolicy: primaryHitPolicy)
                     return TaskResult(index: window.index, tokens: windowData, workerIndex: workerIndex)
                 }
                 inFlight += 1
@@ -1047,19 +1027,36 @@ struct ChunkProcessor {
         // and `chunkWindows` share their indices.
         let orderedChunkOutputs = chunkOutputs.compactMap { $0 }
 
-        guard var mergedTokens = orderedChunkOutputs.first else {
-            return await manager.processTranscriptionResult(
-                tokenIds: [],
-                timestamps: [],
-                confidences: [],
-                encoderSequenceLength: 0,
-                audioSampleCount: totalSamples,
-                processingTime: Date().timeIntervalSince(startTime)
-            )
-        }
+        let mergedTokens = try await mergeAndRepair(
+            orderedChunkOutputs, chunkWindows: chunkWindows, using: manager, workers: workers,
+            decoderLayers: decoderLayers, modelVersion: modelVersion, flushRmsThreshold: flushRmsThreshold,
+            language: language)
+        let allTokens = mergedTokens.map { $0.token }
+        let allTimestamps = mergedTokens.map { $0.timestamp }
+        let allConfidences = mergedTokens.map { $0.confidence }
+        let allDurations = mergedTokens.map { $0.duration }
 
+        return await manager.processTranscriptionResult(
+            tokenIds: allTokens,
+            timestamps: allTimestamps,
+            confidences: allConfidences,
+            tokenDurations: allDurations,
+            fillerSignals: UltraFillerRemoval.scope == nil ? nil : mergedTokens.map(\.fillerSignal),
+            encoderSequenceLength: 0,  // Not relevant for chunk processing
+            audioSampleCount: totalSamples,
+            processingTime: Date().timeIntervalSince(startTime)
+        )
+    }
+
+    private func mergeAndRepair(
+        _ orderedChunkOutputs: [[TokenWindow]], chunkWindows: [WindowFrames],
+        using manager: AsrManager, workers: [AsrManager], decoderLayers: Int, modelVersion: AsrModelVersion?,
+        flushRmsThreshold: Float?, language: Language?, preparation: GapPreparationBudget? = nil
+    ) async throws -> [TokenWindow] {
+        guard var mergedTokens = orderedChunkOutputs.first else { return [] }
         var tables: SeamVocabulary?
         if orderedChunkOutputs.count > 1 {
+            let seamTimingRealignment = await manager.seamTimingRealignment
             let vocabulary = await manager.vocabulary
             let seam = await manager.seamTables(reuse: reuse)
             tables = seam
@@ -1120,24 +1117,12 @@ struct ChunkProcessor {
                 speechRmsThreshold: speechRmsThreshold,
                 spliceSafeTokenIds: spliceSafeTokenIds,
                 vocabulary: vocabulary,
-                language: language
+                language: language,
+                preparation: preparation
             )
         }
 
-        let allTokens = mergedTokens.map { $0.token }
-        let allTimestamps = mergedTokens.map { $0.timestamp }
-        let allConfidences = mergedTokens.map { $0.confidence }
-        let allDurations = mergedTokens.map { $0.duration }
-
-        return await manager.processTranscriptionResult(
-            tokenIds: allTokens,
-            timestamps: allTimestamps,
-            confidences: allConfidences,
-            tokenDurations: allDurations,
-            encoderSequenceLength: 0,  // Not relevant for chunk processing
-            audioSampleCount: totalSamples,
-            processingTime: Date().timeIntervalSince(startTime)
-        )
+        return mergedTokens
     }
 
     private func makeWorkerPool(using manager: AsrManager, count: Int) async -> [AsrManager]? {
@@ -1178,9 +1163,10 @@ struct ChunkProcessor {
         language: Language? = nil,
         emitTokensAfterFrame: Int? = nil,
         initialTimeIndexOverride: Int? = nil,
-        reuse: BatchWindowReuseCache? = nil
-    ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], durations: [Int]) {
-        guard !samples.isEmpty else { return ([], [], [], []) }
+        reuse: BatchWindowReuseCache? = nil, hitPolicy: BatchWindowReuseCache.HitPolicy = .refresh,
+        retries: [Range<Int>] = [], attempt: Int = 0
+    ) async throws -> BatchWindowReuseCache.Value {
+        guard !samples.isEmpty else { return .init(tokens: [], timestamps: [], confidences: [], durations: []) }
         try Task.checkCancellation()
         // Keyed by the loaded encoder too: a context passed after a model reload never matches.
         // Decode-time vocabulary biasing changes the tokens but not the key, so it bypasses reuse.
@@ -1192,13 +1178,19 @@ struct ChunkProcessor {
                 model: encoder, samples: samples, contextSamples: contextSamples,
                 chunkStart: chunkStart, isLastChunk: isLastChunk, flushPendingTokens: flushPendingTokens,
                 maxModelSamples: maxModelSamples, language: language,
-                emitTokensAfterFrame: emitTokensAfterFrame, initialTimeIndex: initialTimeIndexOverride)
+                emitTokensAfterFrame: emitTokensAfterFrame, initialTimeIndex: initialTimeIndexOverride,
+                retries: retries)
         }
-        if let cache, let key, let value = await cache.value(for: key) {
+        if let cache, let key, let value = await cache.value(for: key, attempt: attempt, hitPolicy: hitPolicy) {
             try Task.checkCancellation()
-            return (value.tokens, value.timestamps, value.confidences, value.durations)
+            return value
         }
 
+        // Materialize a nested cut only on a miss. The parent PCM, the cut order and
+        // every boundary are part of the one key used for this window.
+        let cut = attempt == 0 ? nil : retries[attempt - 1]
+        let chunkStart = chunkStart + (cut?.lowerBound ?? 0)
+        let samples = cut.map { Array(samples[$0]) } ?? samples
         // Each window starts with fresh decoder state. Cache hits need no Core ML arrays.
         var decoderState = try TdtDecoderState.make(decoderLayers: decoderLayers)
         let paddedChunk = manager.padAudioIfNeeded(samples, targetLength: maxModelSamples)
@@ -1235,13 +1227,14 @@ struct ChunkProcessor {
         } else {
             value = .init(
                 tokens: hypothesis.ySequence, timestamps: hypothesis.timestamps,
-                confidences: hypothesis.tokenConfidences, durations: hypothesis.tokenDurations)
+                confidences: hypothesis.tokenConfidences, durations: hypothesis.tokenDurations,
+                fillerSignals: hypothesis.fillerSignals)
         }
         if let cache, let key {
-            await cache.store(value, for: key)
+            await cache.store(value, for: key, attempt: attempt)
         }
 
-        return (value.tokens, value.timestamps, value.confidences, value.durations)
+        return value
     }
 
     /// Token IDs that may safely start a seam splice: word-initial (`▁`) or
@@ -1946,6 +1939,7 @@ struct ChunkProcessor {
         windowTimestamps: [Int],
         windowConfidences: [Float],
         windowDurations: [Int],
+        windowSignals: [UltraFillerSignal?]? = nil,
         gapStartFrame: Int,
         gapEndFrame: Int,
         leadWord: (text: String, timestamp: Int)?,
@@ -1974,6 +1968,7 @@ struct ChunkProcessor {
                 && !safeIds.contains(windowTokens[i + 1])
         }
 
+        let signals = windowSignals?.count == windowTokens.count ? windowSignals : nil
         var candidate: [TokenWindow] = []
         var lastInGapIndex = -1
         for tokenIndex in 0..<windowTokens.count {
@@ -1982,11 +1977,12 @@ struct ChunkProcessor {
             let beforeEnd = tailWord == nil || timestamp < gapEndFrame - 1
             guard afterStart, beforeEnd else { continue }
             candidate.append(
-                (
+                .init(
                     token: windowTokens[tokenIndex],
                     timestamp: timestamp,
                     confidence: windowConfidences[tokenIndex],
-                    duration: windowDurations[tokenIndex]
+                    duration: windowDurations[tokenIndex],
+                    fillerSignal: signals?[tokenIndex]
                 )
             )
             lastInGapIndex = tokenIndex
@@ -2002,11 +1998,12 @@ struct ChunkProcessor {
         while lastInGapIndex >= 0, continuesWord(at: next) {
             if windowTimestamps[next] >= gapEndFrame { overran = true }
             candidate.append(
-                (
+                .init(
                     token: windowTokens[next],
                     timestamp: min(windowTimestamps[next], gapEndFrame - 1),
                     confidence: windowConfidences[next],
-                    duration: windowDurations[next]
+                    duration: windowDurations[next],
+                    fillerSignal: signals?[next]
                 )
             )
             next += 1
@@ -2203,6 +2200,23 @@ struct ChunkProcessor {
         return placements
     }
 
+    /// A centred probe often contains all three shorter retries. Keep their exact
+    /// boundaries on that window and materialize each cut only if still needed.
+    struct RepairWindow: Sendable {
+        let start: Int
+        let audio: [Float]
+        let isLastChunk: Bool
+        private(set) var retries: [Range<Int>] = []
+
+        mutating func includeRetry(start lower: Int, end upper: Int) -> Bool {
+            guard !isLastChunk, retries.count < 3, lower >= start, upper > lower,
+                upper <= start + audio.count, upper - lower < audio.count
+            else { return false }
+            retries.append((lower - start)..<(upper - start))
+            return true
+        }
+    }
+
     /// One gap probe of the repair pass: the gap, the words bordering it,
     /// and the audio of each window placement, in the order they are tried.
     private struct SeamGapProbe: Sendable {
@@ -2211,7 +2225,7 @@ struct ChunkProcessor {
         let leadWord: (text: String, timestamp: Int)?
         let tailWord: (text: String, timestamp: Int)?
         let gapEndsAtPunctuation: Bool
-        let placements: [(start: Int, audio: [Float], isLastChunk: Bool)]
+        let placements: [RepairWindow]
     }
 
     /// Re-decode gaps between words, before the first one, or after the last
@@ -2246,6 +2260,24 @@ struct ChunkProcessor {
         )
     }
 
+    /// Reserve in placement order. A right-clamped window can slide when more
+    /// speech arrives, even if frame rounding leaves its end just before EOF.
+    struct GapPreparationBudget {
+        let primaryCount: Int
+        private(set) var remaining: Int
+
+        init(capacity: Int, interiorCount: Int) {
+            primaryCount = min(capacity, interiorCount)
+            remaining = max(0, capacity - interiorCount - 1)
+        }
+
+        mutating func reserve(start: Int, length: Int, totalSamples: Int) -> Bool {
+            guard remaining > 0, max(0, start) + length < totalSamples else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
     internal func repairSeamGaps(
         in tokens: [TokenWindow],
         using workers: [AsrManager],
@@ -2256,8 +2288,10 @@ struct ChunkProcessor {
         speechRmsThreshold: Float,
         spliceSafeTokenIds: Set<Int>?,
         vocabulary: [Int: String],
-        language: Language?
+        language: Language?,
+        preparation: GapPreparationBudget? = nil
     ) async throws -> [TokenWindow] {
+        var budget = preparation
         let frameSamples = ASRConstants.samplesPerEncoderFrame
         let frameDuration = ASRConstants.secondsPerEncoderFrame
         let minGapFrames = Self.seamGapMinGapFrames(
@@ -2290,15 +2324,18 @@ struct ChunkProcessor {
         // path.
         let repairsFileEdges = await workers[0].modelVersion?.isV3Family == true
         let firstGapIndex = repairsFileEdges ? -1 : 0
-        let speechEndSample = repairsFileEdges ? try speechEndSamples() : 0
+        // The last window is deliberately missing during preparation. Its unprocessed
+        // words are not a trailing gap. Only the complete pass may probe this edge.
+        let repairsTail = repairsFileEdges && preparation == nil
+        let speechEndSample = repairsTail ? try speechEndSamples() : 0
         // Iterate so a partial recovery's residual gap (one end has moved)
         // gets its own probe; yielded-nothing gaps are memoized and skipped.
         for _ in 0..<3 {
             var passProbes: [SeamGapProbe] = []
-            let lastGapIndex = repairsFileEdges ? working.count - 1 : working.count - 2
+            let lastGapIndex = repairsTail ? working.count - 1 : working.count - 2
 
             for index in stride(from: firstGapIndex, through: lastGapIndex, by: 1) {
-                guard probes < maxSeamGapRepairs else { break }
+                guard probes < maxSeamGapRepairs, budget?.remaining != 0 else { break }
 
                 let current = index >= 0 ? working[index] : nil
                 let next = index + 1 < working.count ? working[index + 1] : nil
@@ -2321,8 +2358,13 @@ struct ChunkProcessor {
                 let gapEndSample = min(gapEndFrame * frameSamples, totalSamples)
                 guard gapEndSample > gapStartSample else { continue }
 
+                // The adaptive threshold moves while the speaker is recording. Defer
+                // quiet-only gaps to Stop, where even faint speech must be checked.
+                let threshold =
+                    preparation == nil
+                    ? speechRmsThreshold : max(speechRmsThreshold, AsrManager.emptyDecodeRecoveryMinimumRMS)
                 let speechSeconds = try speechLikeSeconds(
-                    from: gapStartSample, to: gapEndSample, threshold: speechRmsThreshold)
+                    from: gapStartSample, to: gapEndSample, threshold: threshold)
                 guard speechSeconds >= seamGapMinSpeechSeconds else { continue }
                 probedGaps.insert(gapStartFrame..<gapEndFrame)
                 probes += 1
@@ -2343,7 +2385,7 @@ struct ChunkProcessor {
                         windowSamples: windowSamples,
                         padSamples: padSamples,
                         retryPadSamples: retryPadSamples)
-                var placements: [(start: Int, audio: [Float], isLastChunk: Bool)] = []
+                var placements: [RepairWindow] = []
                 // A window reaching the end of the speech is the last one: it
                 // flushes, and (after the last word) splices its final word.
                 let audioEndSample = next == nil ? speechEndSample : totalSamples
@@ -2352,8 +2394,11 @@ struct ChunkProcessor {
                     // End at the first surviving token instead; residual interior
                     // gaps in a partial recovery use the existing later passes.
                     let windowEnd = min(gapEndSample, windowSamples)
+                    guard budget?.reserve(start: 0, length: windowEnd, totalSamples: totalSamples) != false else {
+                        continue
+                    }
                     let windowAudio = try readSamples(offset: 0, count: windowEnd)
-                    placements.append((0, windowAudio, windowEnd >= audioEndSample))
+                    placements.append(.init(start: 0, audio: windowAudio, isLastChunk: windowEnd >= audioEndSample))
                 }
                 for candidate in index < 0 ? [] : candidates {
                     let length = min(candidate.length, windowSamples)
@@ -2361,10 +2406,20 @@ struct ChunkProcessor {
                     windowStart = windowStart / frameSamples * frameSamples
                     let windowEnd = min(windowStart + length, totalSamples)
                     guard windowEnd > windowStart else { continue }
+                    if reuse != nil, max(0, candidate.start) + length < audioEndSample,
+                        let previous = placements.indices.last,
+                        placements[previous].includeRetry(start: windowStart, end: windowEnd)
+                    {
+                        continue
+                    }
+                    guard budget?.reserve(start: candidate.start, length: length, totalSamples: totalSamples) != false
+                    else { break }
                     let windowAudio = try readSamples(offset: windowStart, count: windowEnd - windowStart)
-                    placements.append((windowStart, windowAudio, windowEnd >= audioEndSample))
+                    placements.append(
+                        .init(start: windowStart, audio: windowAudio, isLastChunk: windowEnd >= audioEndSample))
                 }
 
+                guard !placements.isEmpty else { continue }
                 passProbes.append(
                     SeamGapProbe(
                         gapStartFrame: gapStartFrame,
@@ -2388,6 +2443,7 @@ struct ChunkProcessor {
             }
 
             guard !passProbes.isEmpty else { break }
+            if preparation != nil { await reuse?.prioritizePreparedRepairs() }
 
             var recoveredByProbe = [[TokenWindow]](repeating: [], count: passProbes.count)
             let reuse = self.reuse
@@ -2421,11 +2477,13 @@ struct ChunkProcessor {
 
             var inserts: [TokenWindow] = []
             for (probe, recovered) in zip(passProbes, recoveredByProbe) where !recovered.isEmpty {
-                logger.info(
-                    "Seam-gap repair: recovered \(recovered.count) tokens in "
-                        + String(format: "%.2fs", Double(probe.gapStartFrame) * frameDuration) + "–"
-                        + String(format: "%.2fs", Double(probe.gapEndFrame) * frameDuration) + " gap"
-                )
+                if budget == nil {
+                    logger.info(
+                        "Seam-gap repair: recovered \(recovered.count) tokens in "
+                            + String(format: "%.2fs", Double(probe.gapStartFrame) * frameDuration) + "–"
+                            + String(format: "%.2fs", Double(probe.gapEndFrame) * frameDuration) + " gap"
+                    )
+                }
                 inserts.append(contentsOf: recovered)
             }
 
@@ -2450,8 +2508,8 @@ struct ChunkProcessor {
         reuse: BatchWindowReuseCache?
     ) async throws -> [TokenWindow] {
         for placement in probe.placements {
-            let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                try await transcribeChunk(
+            for attempt in 0...placement.retries.count {
+                let window = try await transcribeChunk(
                     samples: placement.audio,
                     contextSamples: 0,
                     chunkStart: placement.start,
@@ -2460,33 +2518,31 @@ struct ChunkProcessor {
                     decoderLayers: decoderLayers,
                     maxModelSamples: maxModelSamples,
                     language: language,
-                    reuse: reuse
+                    reuse: reuse, retries: placement.retries, attempt: attempt
                 )
 
-            guard windowTokens.count == windowTimestamps.count,
-                windowTokens.count == windowConfidences.count
-            else { continue }
-            let durations =
-                windowDurations.count == windowTokens.count
-                ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-            let candidate = spliceCandidate(
-                windowTokens: windowTokens,
-                windowTimestamps: windowTimestamps,
-                windowConfidences: windowConfidences,
-                windowDurations: durations,
-                gapStartFrame: probe.gapStartFrame,
-                gapEndFrame: probe.gapEndFrame,
-                leadWord: probe.leadWord,
-                tailWord: probe.tailWord,
-                gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
-                windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
-                spliceSafeTokenIds: spliceSafeTokenIds,
-                vocabulary: vocabulary
-            )
-            // A low-confidence candidate is a hallucination over noise, not
-            // a recovery; try the next placement.
-            if !candidate.isEmpty, isConfidentSplice(candidate) { return candidate }
+                guard window.tokens.count == window.timestamps.count,
+                    window.tokens.count == window.confidences.count
+                else { continue }
+                let candidate = spliceCandidate(
+                    windowTokens: window.tokens,
+                    windowTimestamps: window.timestamps,
+                    windowConfidences: window.confidences,
+                    windowDurations: window.alignedDurations,
+                    windowSignals: window.fillerSignals,
+                    gapStartFrame: probe.gapStartFrame,
+                    gapEndFrame: probe.gapEndFrame,
+                    leadWord: probe.leadWord,
+                    tailWord: probe.tailWord,
+                    gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
+                    windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
+                    spliceSafeTokenIds: spliceSafeTokenIds,
+                    vocabulary: vocabulary
+                )
+                // A low-confidence candidate is a hallucination over noise, not
+                // a recovery; try the next placement.
+                if !candidate.isEmpty, isConfidentSplice(candidate) { return candidate }
+            }
         }
         return []
     }

@@ -130,6 +130,14 @@ public struct ASRConfig: Sendable {
 // MARK: - Results
 
 public struct ASRResult: Codable, Sendable {
+    // All inference-only provenance is excluded, even when encoders include unknown fields.
+    var ultraFillerState: UltraFillerState = .deserialized
+    var ultraSubstitutions: [(range: Range<Int>, term: String, replacement: String)] = []
+    private enum CodingKeys: String, CodingKey {
+        case text, confidence, duration, processingTime, tokenTimings, performanceMetrics
+        case ctcDetectedTerms, ctcAppliedTerms, ctcReplacements
+    }
+
     public let text: String
     public let confidence: Float
     public let duration: TimeInterval
@@ -164,6 +172,7 @@ public struct ASRResult: Codable, Sendable {
         self.ctcDetectedTerms = ctcDetectedTerms
         self.ctcAppliedTerms = ctcAppliedTerms
         self.ctcReplacements = ctcReplacements
+        self.ultraFillerState = .live(rawText: text)
     }
 
     /// Real-time factor (RTFx) - how many times faster than real-time
@@ -178,12 +187,15 @@ public struct ASRResult: Codable, Sendable {
     ///   - detected: Vocabulary terms detected by CTC (candidates considered for replacement)
     ///   - applied: Vocabulary terms actually applied as replacements
     ///   - replacements: The rescoring decision behind each applied term
+    ///   - substitutions: Accepted original UTF-8 ranges, canonical terms and the text used in the transcript.
+    ///     Required only when a caller wants to remove fillers after a change to the recognized text.
     /// - Returns: A new ASRResult with updated text and CTC metadata
     public func withRescoring(
         text: String, detected: [String]?, applied: [String]?,
-        replacements: [VocabularyRescorer.RescoringResult]? = nil
+        replacements: [VocabularyRescorer.RescoringResult]? = nil,
+        substitutions: [(range: Range<Int>, term: String, replacement: String)] = []
     ) -> ASRResult {
-        ASRResult(
+        var result = ASRResult(
             text: text,
             confidence: confidence,
             duration: duration,
@@ -194,6 +206,9 @@ public struct ASRResult: Codable, Sendable {
             ctcAppliedTerms: applied,
             ctcReplacements: replacements
         )
+        result.ultraFillerState = ultraFillerState
+        result.ultraSubstitutions = substitutions
+        return result
     }
 }
 
@@ -203,6 +218,24 @@ public struct TokenTiming: Codable, Sendable {
     public let startTime: TimeInterval
     public let endTime: TimeInterval
     public let confidence: Float
+
+    // Derived only from the current inference. Archived or externally supplied timings are never deletion evidence.
+    var ultraFillerSignal: UltraFillerSignal?
+    var ultraFillerPosition: UltraFillerSegment.Position?
+    private enum CodingKeys: String, CodingKey {
+        case token, tokenId, startTime, endTime, confidence
+    }
+
+    /// Move a token on the recording timeline without separating it from its decoder evidence.
+    public func shifted(by offset: TimeInterval) -> TokenTiming {
+        var result = TokenTiming(
+            token: token, tokenId: tokenId, startTime: startTime + offset, endTime: endTime + offset,
+            confidence: confidence)
+        result.ultraFillerSignal = ultraFillerSignal
+        result.ultraFillerPosition = ultraFillerPosition
+        result.ultraFillerPosition?.offset += offset
+        return result
+    }
 
     public init(
         token: String, tokenId: Int, startTime: TimeInterval, endTime: TimeInterval,

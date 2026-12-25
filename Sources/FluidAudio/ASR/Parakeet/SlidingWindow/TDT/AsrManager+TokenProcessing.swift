@@ -28,7 +28,8 @@ extension AsrManager {
 
     /// Convert frame timestamps to TokenTiming objects
     internal func createTokenTimings(
-        from tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int] = []
+        from tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int] = [],
+        fillerSignals: [UltraFillerSignal?]? = nil
     ) -> [TokenTiming] {
         guard
             !tokenIds.isEmpty && !timestamps.isEmpty && tokenIds.count == timestamps.count
@@ -39,16 +40,11 @@ extension AsrManager {
 
         var timings: [TokenTiming] = []
 
-        // Create combined data for sorting
-        let combinedData = zip(
-            zip(zip(tokenIds, timestamps), confidences),
-            tokenDurations.isEmpty ? Array(repeating: 0, count: tokenIds.count) : tokenDurations
-        ).map {
-            (tokenId: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-        }
-
-        // Sort by timestamp to ensure chronological order
-        let sortedData = combinedData.sorted { $0.timestamp < $1.timestamp }
+        // A stable sort keeps emissions on the same frame in decoder order. Carry their original
+        // indices through the sort so a time adjustment never switches two tokens' evidence.
+        let signals = fillerSignals?.count == tokenIds.count ? fillerSignals : nil
+        let count = tokenDurations.isEmpty ? tokenIds.count : min(tokenDurations.count, tokenIds.count)
+        let order = (0..<count).sorted { timestamps[$0] < timestamps[$1] }
 
         let frameDuration = ASRConstants.secondsPerEncoderFrame
 
@@ -61,23 +57,22 @@ extension AsrManager {
             ProcessInfo.processInfo.environment["TDT_EMISSION_DELAY_FRAMES"]
             .flatMap { Int($0) } ?? 1
 
-        for i in 0..<sortedData.count {
-            let data = sortedData[i]
-            let tokenId = data.tokenId
-            let frameIndex = max(0, data.timestamp - emissionDelayFrames)
+        for (i, index) in order.enumerated() {
+            let tokenId = tokenIds[index]
+            let frameIndex = max(0, timestamps[index] - emissionDelayFrames)
             let nextFrameIndex =
-                i < sortedData.count - 1
-                ? max(0, sortedData[i + 1].timestamp - emissionDelayFrames)
+                i < order.count - 1
+                ? max(0, timestamps[order[i + 1]] - emissionDelayFrames)
                 : frameIndex
 
             let startTime = TimeInterval(frameIndex) * frameDuration
 
             // Calculate end time using actual token duration if available
             let endTime: TimeInterval
-            if !tokenDurations.isEmpty && data.duration > 0 {
-                let durationInSeconds = TimeInterval(data.duration) * frameDuration
+            if !tokenDurations.isEmpty && tokenDurations[index] > 0 {
+                let durationInSeconds = TimeInterval(tokenDurations[index]) * frameDuration
                 endTime = startTime + max(durationInSeconds, frameDuration)
-            } else if i < sortedData.count - 1 {
+            } else if i < order.count - 1 {
                 let nextStartTime = TimeInterval(nextFrameIndex) * frameDuration
                 endTime = max(nextStartTime, startTime + frameDuration)
             } else {
@@ -92,9 +87,9 @@ extension AsrManager {
             let tokenText = normalizedTimingToken(rawToken)
 
             // Use actual confidence score from TDT decoder
-            let tokenConfidence = data.confidence
+            let tokenConfidence = confidences[index]
 
-            let timing = TokenTiming(
+            var timing = TokenTiming(
                 token: tokenText,
                 tokenId: tokenId,
                 startTime: startTime,
@@ -102,6 +97,7 @@ extension AsrManager {
                 confidence: tokenConfidence
             )
 
+            timing.ultraFillerSignal = signals?[index]
             timings.append(timing)
         }
         return timings
@@ -112,19 +108,27 @@ extension AsrManager {
     /// lacks (quotation marks); NeMo and HF decoding skip special tokens, so a transcript never contains it. The
     /// decoder itself still consumed the token, so its LSTM state matches the reference decode.
     internal func droppingUnknownTokens(
-        tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int]
-    ) -> (tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int]) {
+        tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int],
+        fillerSignals: [UltraFillerSignal?]? = nil
+    ) -> (
+        tokenIds: [Int], timestamps: [Int], confidences: [Float], tokenDurations: [Int],
+        fillerSignals: [UltraFillerSignal?]?
+    ) {
+        let signals = fillerSignals?.count == tokenIds.count ? fillerSignals : nil
         let unknownIds = Set(
             vocabulary.compactMap { $0.value == ASRConstants.sentencePieceUnknownToken ? $0.key : nil })
         guard !unknownIds.isEmpty, tokenIds.contains(where: unknownIds.contains) else {
-            return (tokenIds, timestamps, confidences, tokenDurations)
+            return (tokenIds, timestamps, confidences, tokenDurations, signals)
         }
         let keep = tokenIds.indices.filter { !unknownIds.contains(tokenIds[$0]) }
         // Parallel arrays are either empty or aligned with tokenIds; filter only the aligned ones.
         func aligned<T>(_ values: [T]) -> [T] {
             values.count == tokenIds.count ? keep.map { values[$0] } : values
         }
-        return (keep.map { tokenIds[$0] }, aligned(timestamps), aligned(confidences), aligned(tokenDurations))
+        return (
+            keep.map { tokenIds[$0] }, aligned(timestamps), aligned(confidences), aligned(tokenDurations),
+            signals.map(aligned)
+        )
     }
 
     /// A token paired with the global encoder-frame index at which it was emitted.

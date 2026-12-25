@@ -420,6 +420,7 @@ extension ChunkProcessor {
             timestamps: allTimestamps,
             confidences: allConfidences,
             tokenDurations: allDurations,
+            fillerSignals: UltraFillerRemoval.scope == nil ? nil : mergedTokens.map(\.fillerSignal),
             encoderSequenceLength: 0,
             audioSampleCount: totalSamples,
             processingTime: Date().timeIntervalSince(startTime)
@@ -504,36 +505,20 @@ extension ChunkProcessor {
         let emitTokensAfterFrame =
             layout.warmupSamples > 0 ? chunkStart / ASRConstants.samplesPerEncoderFrame : nil
 
-        let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-            try await Self.transcribeChunk(
-                samples: chunkSamplesArray,
-                contextSamples: contextSamples,
-                chunkStart: layout.chunkStartOffset,
-                isLastChunk: layout.isLastChunk,
-                using: manager,
-                decoderLayers: decoderLayers,
-                maxModelSamples: maxModelSamples,
-                language: language,
-                emitTokensAfterFrame: emitTokensAfterFrame,
-                initialTimeIndexOverride: emitTokensAfterFrame == nil ? nil : 0,
-                reuse: reuse
-            )
+        let window = try await Self.transcribeChunk(
+            samples: chunkSamplesArray,
+            contextSamples: contextSamples,
+            chunkStart: layout.chunkStartOffset,
+            isLastChunk: layout.isLastChunk,
+            using: manager,
+            decoderLayers: decoderLayers,
+            maxModelSamples: maxModelSamples,
+            language: language,
+            emitTokensAfterFrame: emitTokensAfterFrame,
+            initialTimeIndexOverride: emitTokensAfterFrame == nil ? nil : 0,
+            reuse: reuse
+        )
 
-        guard
-            windowTokens.count == windowTimestamps.count
-                && windowTokens.count == windowConfidences.count
-        else {
-            throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-        }
-
-        let durations =
-            windowDurations.count == windowTokens.count
-            ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-        return zip(
-            zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-        ).map {
-            (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-        }
+        return try window.windows()
     }
 }

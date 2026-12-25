@@ -17,7 +17,7 @@ struct UnifiedTokenTimingTests {
     private func emission(
         _ token: Int, frame: Int, confidence: Float = 0.9
     ) -> ChunkProcessor.TokenWindow {
-        (token: token, timestamp: frame, confidence: confidence, duration: 0)
+        .init(token: token, timestamp: frame, confidence: confidence, duration: 0)
     }
 
     @Test

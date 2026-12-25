@@ -885,9 +885,8 @@ final class ChunkProcessorTests: XCTestCase {
         9: ".",
     ]
 
-    private func word(_ ids: [Int], from start: Int) -> [(token: Int, timestamp: Int, confidence: Float, duration: Int)]
-    {
-        ids.enumerated().map { (token: $0.element, timestamp: start + $0.offset, confidence: 0.95, duration: 1) }
+    private func word(_ ids: [Int], from start: Int) -> [ChunkProcessor.TokenWindow] {
+        ids.enumerated().map { .init(token: $0.element, timestamp: start + $0.offset, confidence: 0.95, duration: 1) }
     }
 
     func testCollapseSeamWordDuplicatesRemovesMultiTokenDuplicate() {

@@ -128,6 +128,7 @@ extension AsrManager {
                 timestamps: hypothesis.timestamps,
                 confidences: hypothesis.tokenConfidences,
                 tokenDurations: hypothesis.tokenDurations,
+                fillerSignals: hypothesis.fillerSignals,
                 encoderSequenceLength: encoderSequenceLength,
                 audioSampleCount: audioSamples.count,
                 processingTime: Date().timeIntervalSince(startTime)
@@ -1093,18 +1094,21 @@ extension AsrManager {
         timestamps: [Int] = [],
         confidences: [Float] = [],
         tokenDurations: [Int] = [],
+        fillerSignals: [UltraFillerSignal?]? = nil,
         encoderSequenceLength: Int,
         audioSampleCount: Int,
         processingTime: TimeInterval
     ) -> ASRResult {
 
-        let (tokenIds, timestamps, confidences, tokenDurations) = droppingUnknownTokens(
-            tokenIds: tokenIds, timestamps: timestamps, confidences: confidences, tokenDurations: tokenDurations)
+        let (tokenIds, timestamps, confidences, tokenDurations, signals) = droppingUnknownTokens(
+            tokenIds: tokenIds, timestamps: timestamps, confidences: confidences, tokenDurations: tokenDurations,
+            fillerSignals: fillerSignals)
         let text = convertTokensToText(tokenIds)
         let duration = TimeInterval(audioSampleCount) / TimeInterval(config.sampleRate)
 
-        let resultTimings = createTokenTimings(
-            from: tokenIds, timestamps: timestamps, confidences: confidences, tokenDurations: tokenDurations)
+        var resultTimings = createTokenTimings(
+            from: tokenIds, timestamps: timestamps, confidences: confidences, tokenDurations: tokenDurations,
+            fillerSignals: signals)
 
         let confidence = calculateConfidence(
             tokenCount: tokenIds.count,
@@ -1112,13 +1116,23 @@ extension AsrManager {
             tokenConfidences: confidences
         )
 
-        return ASRResult(
+        let scope = UltraFillerRemoval.scope
+        if let scope, scope.modelID == asrModels?.ultraFillerLoadID {
+            UltraFillerSegment.bind(&resultTimings, expectedCount: tokenIds.count, scope: scope)
+        }
+        var result = ASRResult(
             text: text,
             confidence: confidence,
             duration: duration,
             processingTime: processingTime,
             tokenTimings: resultTimings
         )
+        if let scope, resultTimings.isEmpty {
+            result.ultraFillerState =
+                tokenIds.isEmpty
+                ? .empty(scope) : .refused(scope.request, .degraded(.partial))
+        }
+        return result
     }
 
     private func uniquePreservingOrder(_ values: [String]) -> [String] {

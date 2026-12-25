@@ -7,6 +7,7 @@ struct TdtHypothesis {
     var timestamps: [Int] = []
     var tokenDurations: [Int] = []
     var tokenConfidences: [Float] = []
+    var fillerSignals: [UltraFillerSignal?]?
     /// Tokens the decoder consumed but did not emit because they fell before
     /// the caller's emission cutoff (a window re-decode of audio previous
     /// windows already covered), with their global frames. Seam reconciliation

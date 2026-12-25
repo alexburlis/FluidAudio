@@ -18,8 +18,8 @@ final class ChunkProcessorUnspacedScriptTests: XCTestCase {
         (token: id, timestamp: frame, confidence: 0.9, duration: 1)
     }
 
-    private func text(_ tokens: [Token]) -> String {
-        tokens.map { vocabulary[$0.token] ?? "?" }.joined()
+    private func text(_ tokens: [Int]) -> String {
+        tokens.map { vocabulary[$0] ?? "?" }.joined()
     }
 
     private func processor() -> ChunkProcessor {
@@ -31,7 +31,7 @@ final class ChunkProcessorUnspacedScriptTests: XCTestCase {
     ) -> String {
         let safe = ChunkProcessor.spliceSafeTokenIds(vocabulary: vocabulary, modelVersion: modelVersion)
         return text(
-            processor().mergeTokenWindowsForTesting(left: left, right: right, spliceSafeTokenIds: safe))
+            processor().mergeTokenWindowsForTesting(left: left, right: right, spliceSafeTokenIds: safe).map(\.token))
     }
 
     /// Left window ends after "愛をつ"; right window starts at "を" and carries the rest.
@@ -85,7 +85,7 @@ final class ChunkProcessorUnspacedScriptTests: XCTestCase {
             spliceSafeTokenIds: ChunkProcessor.spliceSafeTokenIds(
                 vocabulary: vocabulary, modelVersion: .tdtJa),
             vocabulary: vocabulary)
-        XCTAssertEqual(text(candidate), "をつかいます")
+        XCTAssertEqual(text(candidate.map(\.token)), "をつかいます")
     }
 
     /// Without a word guard the repair pass probes only gaps of 1.5 s or more: its short-gap rules

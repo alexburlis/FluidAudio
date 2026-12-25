@@ -131,15 +131,15 @@ final class VocabularyRescoringSurfacingTests: XCTestCase {
     /// mean follows `AsrManager`'s rule rather than a fresh one.
     func testMeanConfidenceFollowsAsrManagerRule() {
         let emissions: [ChunkProcessor.TokenWindow] = [
-            (token: 1, timestamp: 0, confidence: 0.8, duration: 1),
-            (token: 2, timestamp: 2, confidence: 0.6, duration: 1),
+            .init(token: 1, timestamp: 0, confidence: 0.8, duration: 1),
+            .init(token: 2, timestamp: 2, confidence: 0.6, duration: 1),
         ]
         XCTAssertEqual(UnifiedAsrManager.meanConfidence(of: emissions, isEmpty: false), 0.7, accuracy: 1e-6)
         XCTAssertEqual(UnifiedAsrManager.meanConfidence(of: emissions, isEmpty: true), 0.1, accuracy: 1e-6)
         XCTAssertEqual(UnifiedAsrManager.meanConfidence(of: [], isEmpty: false), 0.5, accuracy: 1e-6)
         XCTAssertEqual(
             UnifiedAsrManager.meanConfidence(
-                of: [(token: 1, timestamp: 0, confidence: 0.01, duration: 1)], isEmpty: false),
+                of: [.init(token: 1, timestamp: 0, confidence: 0.01, duration: 1)], isEmpty: false),
             0.1, accuracy: 1e-6)
     }
 

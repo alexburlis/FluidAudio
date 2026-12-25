@@ -116,7 +116,8 @@ internal struct TdtDecoderV3: Sendable {
         punctuationTokenIds: Set<Int>? = nil,
         emitTokensAfterGlobalFrame: Int? = nil,
         initialTimeIndexOverride: Int? = nil,
-        vocabularyTerms: [CustomVocabularyTerm] = []
+        vocabularyTerms: [CustomVocabularyTerm] = [],
+        fillerLanguage: Language? = nil
     ) async throws -> TdtHypothesis {
         // Early exit for very short audio (< 160ms)
         guard encoderSequenceLength > 1 else {
@@ -150,6 +151,8 @@ internal struct TdtDecoderV3: Sendable {
 
         var hypothesis = TdtHypothesis(decState: decoderState)
         hypothesis.lastToken = decoderState.lastToken
+        let detector = fillerLanguage.flatMap { $0 == language ? UltraFillerDetector(language: $0) : nil }
+        if detector != nil { hypothesis.fillerSignals = [] }
 
         // Initialize time tracking for frame navigation
         // timeIndices: Current position in encoder frames (advances by duration)
@@ -312,6 +315,7 @@ internal struct TdtDecoderV3: Sendable {
                     label: &label, score: &score,
                     topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
             }
+            var unbiasedLabel = label
             let biasReplacedBlank = Self.applyVocabularyBias(
                 vocabularyBias, label: &label, score: &score, decision: decision, blankId: blankId,
                 allowed: biasAllows)
@@ -406,6 +410,7 @@ internal struct TdtDecoderV3: Sendable {
                         label: &label, score: &score,
                         topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
                 }
+                unbiasedLabel = label
                 let innerBiasReplacedBlank = Self.applyVocabularyBias(
                     vocabularyBias, label: &label, score: &score, decision: innerDecision, blankId: blankId,
                     allowed: biasAllows)
@@ -444,7 +449,12 @@ internal struct TdtDecoderV3: Sendable {
                     emissionTimestamp: emissionTimestamp,
                     emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame
                 ) {
-                    // Add token to output sequence
+                    if let detector {
+                        hypothesis.fillerSignals?.append(
+                            detector.emission(
+                                tokenID: label, confidence: score, biased: label != unbiasedLabel,
+                                encoder: reusableEncoderStep, predictor: reusableDecoderStep))
+                    }
                     hypothesis.ySequence.append(label)
                     hypothesis.score += score
                     hypothesis.timestamps.append(emissionTimestamp)
@@ -598,7 +608,12 @@ internal struct TdtDecoderV3: Sendable {
                         emissionTimestamp: finalTimestamp,
                         emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame
                     ) {
-                        // Non-blank token found - emit it
+                        if let detector {
+                            hypothesis.fillerSignals?.append(
+                                detector.emission(
+                                    tokenID: token, confidence: score, biased: token != decision.token,
+                                    encoder: reusableEncoderStep, predictor: reusableDecoderStep))
+                        }
                         hypothesis.ySequence.append(token)
                         hypothesis.score += score
                         // Use the current processing position for timestamp, ensuring it doesn't exceed bounds
