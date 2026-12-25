@@ -7,9 +7,17 @@ import Foundation
 /// Text normalization: Applies lowercasing + NFKC normalization before BPE encoding,
 /// matching the standard NeMo CTC tokenization pipeline.
 public final class BpeTokenizer: Sendable {
-    private let vocab: [String: Int]
-    private let merges: [(String, String)]
-    private let addedTokens: [String: Int]
+    private struct MergeRule: Sendable {
+        let rank: Int32
+        let merged: Int32
+    }
+
+    private let symbolToOutputId: [Int]
+    private let stringToSymbol: [String: Int32]
+    private let asciiToSymbol: [Int32]
+    private let wordBoundarySymbolId: Int32
+    private let mergeRules: [UInt64: MergeRule]
+    private let cachedUnknownTokenId: Int
 
     public enum Error: Swift.Error, LocalizedError {
         case fileNotFound(URL)
@@ -92,9 +100,69 @@ public final class BpeTokenizer: Sendable {
     }
 
     private init(vocab: [String: Int], merges: [(String, String)], addedTokens: [String: Int]) {
-        self.vocab = vocab
-        self.merges = merges
-        self.addedTokens = addedTokens
+        let unkId = addedTokens["<unk>"] ?? vocab["<unk>"] ?? 0
+        self.cachedUnknownTokenId = unkId
+
+        var symbolByString: [String: Int32] = [:]
+        var outputIds: [Int] = []
+        symbolByString.reserveCapacity(vocab.count + addedTokens.count + merges.count)
+        outputIds.reserveCapacity(vocab.count + addedTokens.count + merges.count)
+
+        @inline(__always)
+        func intern(_ token: String) -> Int32 {
+            if let existing = symbolByString[token] {
+                return existing
+            }
+            let id = Int32(outputIds.count)
+            symbolByString[token] = id
+            outputIds.append(addedTokens[token] ?? vocab[token] ?? unkId)
+            return id
+        }
+
+        for token in addedTokens.keys {
+            _ = intern(token)
+        }
+        for token in vocab.keys {
+            _ = intern(token)
+        }
+
+        var rules: [UInt64: MergeRule] = [:]
+        rules.reserveCapacity(merges.count)
+        for (rank, pair) in merges.enumerated() {
+            let leftId = intern(pair.0)
+            let rightId = intern(pair.1)
+            let mergedId = intern(pair.0 + pair.1)
+            let key = Self.pairKey(leftId, rightId)
+            // Preserve firstIndex(where:) priority when a pair appears more than once.
+            if rules[key] == nil {
+                rules[key] = MergeRule(rank: Int32(rank), merged: mergedId)
+            }
+        }
+
+        let boundaryId = symbolByString[ASRConstants.sentencePieceWordBoundary] ?? -1
+        var asciiTable = [Int32](repeating: -1, count: 128)
+        for byte in 0..<128 {
+            if byte == 32 {
+                asciiTable[byte] = boundaryId
+            } else if byte >= 65 && byte <= 90 {
+                let lower = String(UnicodeScalar(byte + 32)!)
+                asciiTable[byte] = symbolByString[lower] ?? -1
+            } else {
+                let str = String(UnicodeScalar(byte)!)
+                asciiTable[byte] = symbolByString[str] ?? -1
+            }
+        }
+
+        self.symbolToOutputId = outputIds
+        self.stringToSymbol = symbolByString
+        self.asciiToSymbol = asciiTable
+        self.wordBoundarySymbolId = boundaryId
+        self.mergeRules = rules
+    }
+
+    @inline(__always)
+    private static func pairKey(_ left: Int32, _ right: Int32) -> UInt64 {
+        (UInt64(UInt32(bitPattern: left)) << 32) | UInt64(UInt32(bitPattern: right))
     }
 
     /// Encode text to token IDs using BPE.
@@ -114,72 +182,84 @@ public final class BpeTokenizer: Sendable {
         addSpecialTokens: Bool = false,
         prependWordBoundary: Bool = true
     ) -> [Int] {
-        // Normalize: lowercase + NFKC normalization (matches NeMo CTC models)
-        let normalized = text.lowercased().precomposedStringWithCompatibilityMapping
+        var ids: [Int32] = []
 
-        // Pre-tokenize: replace spaces with ▁ (sentencepiece style)
-        let leading = prependWordBoundary ? ASRConstants.sentencePieceWordBoundary : ""
-        let preprocessed =
-            leading + normalized.replacingOccurrences(of: " ", with: ASRConstants.sentencePieceWordBoundary)
+        // All 128 ASCII chars are NFKC-fixed; exclude CR (13) so CRLF grapheme
+        // clustering matches String Character iteration on the slow path.
+        let isFastASCII = text.utf8.allSatisfy { $0 < 128 && $0 != 13 }
+        if isFastASCII {
+            ids.reserveCapacity(text.utf8.count + (prependWordBoundary ? 1 : 0))
+            if prependWordBoundary {
+                ids.append(wordBoundarySymbolId)
+            }
+            for byte in text.utf8 {
+                ids.append(asciiToSymbol[Int(byte)])
+            }
+        } else {
+            // Normalize: lowercase + NFKC normalization (matches NeMo CTC models)
+            let normalized = text.lowercased().precomposedStringWithCompatibilityMapping
 
-        // Split into characters
-        var word = preprocessed.map { String($0) }
+            // Pre-tokenize: replace spaces with ▁ (sentencepiece style)
+            let leading = prependWordBoundary ? ASRConstants.sentencePieceWordBoundary : ""
+            let preprocessed =
+                leading + normalized.replacingOccurrences(of: " ", with: ASRConstants.sentencePieceWordBoundary)
 
-        // Apply BPE merges iteratively
-        while word.count >= 2 {
-            // Find the highest priority merge (earliest in merges list)
-            var bestMergeIndex: Int? = nil
-            var bestMergePair: (String, String)? = nil
+            ids.reserveCapacity(preprocessed.count)
+            for ch in preprocessed {
+                ids.append(stringToSymbol[String(ch)] ?? -1)
+            }
+        }
 
-            for i in 0..<word.count - 1 {
-                let pair = (word[i], word[i + 1])
+        // Apply BPE merges iteratively in-place using precompiled rank lookup.
+        var count = ids.count
+        while count >= 2 {
+            var bestRank = Int32.max
+            var bestFirst: Int32 = -1
+            var bestSecond: Int32 = -1
+            var bestMerged: Int32 = -1
 
-                // Check if this pair has a merge rule
-                guard let mergeIndex = merges.firstIndex(where: { $0.0 == pair.0 && $0.1 == pair.1 }) else {
-                    continue
-                }
-
-                // Update best merge if this is higher priority (lower index)
-                if bestMergeIndex.map({ mergeIndex < $0 }) ?? true {
-                    bestMergeIndex = mergeIndex
-                    bestMergePair = pair
+            for i in 0..<(count - 1) {
+                let first = ids[i]
+                let second = ids[i + 1]
+                if first < 0 || second < 0 { continue }
+                guard let rule = mergeRules[Self.pairKey(first, second)] else { continue }
+                if rule.rank < bestRank {
+                    bestRank = rule.rank
+                    bestFirst = first
+                    bestSecond = second
+                    bestMerged = rule.merged
                 }
             }
 
-            // No more merges possible
-            guard let (first, second) = bestMergePair else { break }
+            guard bestRank != Int32.max else { break }
 
-            // Apply the merge to ALL occurrences of the winning pair (standard BPE)
-            var newWord: [String] = []
-            var i = 0
-            while i < word.count {
-                if i < word.count - 1 && word[i] == first && word[i + 1] == second {
-                    newWord.append(first + second)
-                    i += 2  // Skip the next token since we merged it
+            var write = 0
+            var read = 0
+            while read < count {
+                if read + 1 < count && ids[read] == bestFirst && ids[read + 1] == bestSecond {
+                    ids[write] = bestMerged
+                    write += 1
+                    read += 2
                 } else {
-                    newWord.append(word[i])
-                    i += 1
+                    ids[write] = ids[read]
+                    write += 1
+                    read += 1
                 }
             }
-            word = newWord
+            count = write
         }
 
-        // Convert tokens to IDs
-        return word.compactMap { token -> Int? in
-            // Check added tokens first (special tokens)
-            if let id = addedTokens[token] {
-                return id
-            }
-            // Then check vocabulary
-            if let id = vocab[token] {
-                return id
-            }
-            return unknownTokenId
+        var result: [Int] = []
+        result.reserveCapacity(count)
+        for i in 0..<count {
+            let sym = ids[i]
+            result.append(sym >= 0 ? symbolToOutputId[Int(sym)] : cachedUnknownTokenId)
         }
+        return result
     }
 
     /// The ID `encode` emits for a piece outside the vocabulary: `<unk>`, or 0 when the vocabulary lacks one.
     var unknownTokenId: Int {
-        addedTokens["<unk>"] ?? vocab["<unk>"] ?? 0
+        cachedUnknownTokenId
     }
 }
