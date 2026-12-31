@@ -48,15 +48,15 @@ let package = Package(
             ]
         ),
         // Byte-exact NeMo text normalization (FST engine, all 7 languages).
-        // Prebuilt xcframework from FluidInference/text-processing-rs v0.3.4
+        // Prebuilt xcframework from FluidInference/text-processing-rs v0.3.6
         // (macOS, iOS, iOS Simulator and Mac Catalyst slices).
         // Always linked on tools < 6.2; Package@swift-6.2.swift exposes it as
         // the opt-out `NemoTextProcessing` trait (#880, #888).
         .binaryTarget(
             name: "NemoTextProcessing",
             url:
-                "https://github.com/FluidInference/text-processing-rs/releases/download/v0.3.4/NemoTextProcessing.xcframework.zip",
-            checksum: "fdfebc5ce0938624435aa217d5425394f0b946cc0dd47bd01b66917e671be851"
+                "https://github.com/FluidInference/text-processing-rs/releases/download/v0.3.6/NemoTextProcessing.xcframework.zip",
+            checksum: "9f673073378babe26af0052f62f58d8e841a3b9a97e4c8a7ba59d63682d3d385"
         ),
         .target(
             name: "FastClusterWrapper",

@@ -62,7 +62,18 @@ public final class TextNormalizer: Sendable {
     /// Ambiguous numeric operators must remain available to ITN.
     private static let numericInfixWords: Set<String> = ["dot", "plus"]
 
-    public init() {}
+    #if canImport(CNemoTextProcessing)
+    // Since 0.3.5 the binary defaults to compiled grammars. Preserve the existing
+    // sentence options, punctuation commands and numeric spans. The switch is
+    // process-wide, so set it once. NemoTextNormalizer uses nemo_tn_fst directly.
+    private static let configureNormalization: Void = nemo_set_rule_based_engine(1)
+    #endif
+
+    public init() {
+        #if canImport(CNemoTextProcessing)
+        _ = Self.configureNormalization
+        #endif
+    }
 
     // MARK: - Normalization
 
